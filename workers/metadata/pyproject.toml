@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "butyrka-metadata-worker"
+version = "0.3.0"
+description = "Optional read-only JSON Lines metadata matching worker for Butyrka"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+beets = ["beets>=1.6.0"]
+chroma = ["beets>=1.6.0", "pyacoustid>=1.3.0"]
+all = ["beets>=1.6.0", "pyacoustid>=1.3.0"]
+
+[project.scripts]
+butyrka-metadata-worker = "butyrka_metadata_worker:main"
+
+[tool.setuptools]
+py-modules = ["butyrka_metadata_worker"]

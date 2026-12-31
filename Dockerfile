@@ -23,6 +23,7 @@ RUN apt-get update \
     && useradd --system --uid 10001 --create-home butyrka
 
 COPY --from=rust-builder /app/target/release/butyrka /usr/local/bin/butyrka
+COPY workers/metadata/butyrka_metadata_worker.py /usr/local/lib/butyrka/butyrka_metadata_worker.py
 
 RUN mkdir -p /data /music && chown -R butyrka:butyrka /data
 USER butyrka
