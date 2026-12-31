@@ -11,7 +11,7 @@ pub use hash::{hash_bytes_blake3, hash_file_blake3};
 pub use streaming::{ByteRange, ByteStream, open_range_stream, parse_range_header};
 pub use tags::{
     EmbeddedArtwork, ScannedMetadata, TagWriteSpec, find_folder_cover, is_supported_audio_file,
-    mime_type_for_extension, probe_and_read_tags, write_tags,
+    mime_type_for_extension, probe_and_read_tags, split_artist_names, write_tags,
 };
 pub use transcode::{
     TranscodeLimiter, TranscodeRequest, ffmpeg_available, mime_type_for_transcode_format,

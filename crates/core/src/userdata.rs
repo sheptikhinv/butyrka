@@ -606,11 +606,25 @@ pub async fn get_catalog_stats(
 
     let (artist_count,): (i64,) = {
         let sql = format!(
-            "SELECT COUNT(DISTINCT artist_id) FROM tracks WHERE library_id IN ({lib_ph}) AND is_available = 1 AND artist_id IS NOT NULL"
+            "SELECT COUNT(DISTINCT artist_id) FROM (
+                 SELECT artist_id FROM tracks WHERE library_id IN ({lib_ph}) AND is_available = 1 AND artist_id IS NOT NULL
+                 UNION
+                 SELECT ta.artist_id FROM track_artists ta
+                 JOIN tracks t ON t.id = ta.track_id
+                 WHERE t.library_id IN ({lib_ph}) AND t.is_available = 1
+                 UNION
+                 SELECT album_artist_id AS artist_id FROM albums WHERE library_id IN ({lib_ph}) AND is_available = 1 AND album_artist_id IS NOT NULL
+                 UNION
+                 SELECT aa.artist_id FROM album_artists aa
+                 JOIN albums al ON al.id = aa.album_id
+                 WHERE al.library_id IN ({lib_ph}) AND al.is_available = 1
+             )"
         );
         let mut q = sqlx::query_as(&sql);
-        for lib in &allowed {
-            q = q.bind(lib);
+        for _ in 0..4 {
+            for lib in &allowed {
+                q = q.bind(lib);
+            }
         }
         q.fetch_one(pool).await?
     };

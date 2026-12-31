@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, UNIX_EPOCH};
@@ -15,12 +15,15 @@ use butyrka_db::models::{LibraryRow, TrackView};
 use butyrka_db::search::upsert_track_fts;
 use butyrka_media::{
     find_folder_cover, hash_file_blake3, is_supported_audio_file, probe_and_read_tags,
-    store_artwork, write_tags, ScannedMetadata, TagWriteSpec,
+    split_artist_names, store_artwork, write_tags, ScannedMetadata, TagWriteSpec,
 };
 
 use crate::catalog::get_library_by_id;
 use crate::error::CoreError;
-use crate::scanner::{find_or_create_album, find_or_create_artist, upsert_artwork_row};
+use crate::scanner::{
+    find_or_create_album, resolve_artist_credits, sync_album_artists, sync_track_artists,
+    upsert_artwork_row,
+};
 use crate::state::CoreContext;
 
 pub const DEFAULT_PATH_TEMPLATE: &str = "{album_artist}/{year} - {album}/{track} - {title}.{ext}";
@@ -115,6 +118,10 @@ pub struct ItemMetaSnapshot {
     pub title: String,
     pub artist: String,
     pub album_artist: String,
+    #[serde(default)]
+    pub artists: Vec<String>,
+    #[serde(default)]
+    pub album_artists: Vec<String>,
     pub album: String,
     pub track_number: Option<i64>,
     pub disc_number: Option<i64>,
@@ -132,12 +139,32 @@ pub struct ItemMetaSnapshot {
     pub musicbrainz_artist_id: Option<String>,
 }
 
+impl ItemMetaSnapshot {
+    pub fn effective_artists(&self) -> Vec<String> {
+        if !self.artists.is_empty() {
+            self.artists.clone()
+        } else {
+            split_artist_names(&self.artist)
+        }
+    }
+
+    pub fn effective_album_artists(&self) -> Vec<String> {
+        if !self.album_artists.is_empty() {
+            self.album_artists.clone()
+        } else {
+            split_artist_names(&self.album_artist)
+        }
+    }
+}
+
 impl From<&ScannedMetadata> for ItemMetaSnapshot {
     fn from(m: &ScannedMetadata) -> Self {
         Self {
             title: m.title.clone(),
             artist: m.artist.clone(),
             album_artist: m.album_artist.clone(),
+            artists: m.artists.clone(),
+            album_artists: m.album_artists.clone(),
             album: m.album.clone(),
             track_number: m.track_number,
             disc_number: m.disc_number,
@@ -1072,10 +1099,24 @@ pub async fn save_import_decision(
                     meta.title = v;
                 }
                 if let Some(v) = item_in.artist {
-                    meta.artist = v;
+                    if !v.eq_ignore_ascii_case(&meta.artist) {
+                        meta.artists = split_artist_names(&v);
+                    }
+                    meta.artist = if meta.artists.len() > 1 {
+                        meta.artists.join(", ")
+                    } else {
+                        v
+                    };
                 }
                 if let Some(v) = item_in.album_artist {
-                    meta.album_artist = v;
+                    if !v.eq_ignore_ascii_case(&meta.album_artist) {
+                        meta.album_artists = split_artist_names(&v);
+                    }
+                    meta.album_artist = if meta.album_artists.len() > 1 {
+                        meta.album_artists.join(", ")
+                    } else {
+                        v
+                    };
                 }
                 if let Some(v) = item_in.album {
                     meta.album = v;
@@ -1263,10 +1304,14 @@ pub async fn apply_import_job(
                 std::fs::copy(&src, &stg)
                     .map_err(|e| CoreError::Internal(format!("stage copy failed: {e}")))?;
                 if do_write_tags {
+                    let artists_list = meta_for_tags.effective_artists();
+                    let album_artists_list = meta_for_tags.effective_album_artists();
                     let spec = TagWriteSpec {
                         title: Some(meta_for_tags.title),
                         artist: Some(meta_for_tags.artist),
                         album_artist: Some(meta_for_tags.album_artist),
+                        artists: Some(artists_list),
+                        album_artists: Some(album_artists_list),
                         album: Some(meta_for_tags.album),
                         track_number: meta_for_tags.track_number.and_then(|n| u32::try_from(n).ok()),
                         disc_number: meta_for_tags.disc_number.and_then(|n| u32::try_from(n).ok()),
@@ -1466,26 +1511,28 @@ pub async fn apply_import_job(
             continue;
         }
 
-        let album_artist_id = find_or_create_artist(
+        let album_artist_credits = resolve_artist_credits(
             pool,
             &library.owner_instance_id,
+            &meta.effective_album_artists(),
             &meta.album_artist,
             meta.musicbrainz_artist_id.as_deref(),
             cover_art_id.as_deref(),
         )
         .await?;
-        let artist_id = if meta.artist.eq_ignore_ascii_case(&meta.album_artist) {
-            album_artist_id.clone()
-        } else {
-            find_or_create_artist(
-                pool,
-                &library.owner_instance_id,
-                &meta.artist,
-                meta.musicbrainz_artist_id.as_deref(),
-                cover_art_id.as_deref(),
-            )
-            .await?
-        };
+        let album_artist_id = album_artist_credits[0].0.clone();
+
+        let track_artist_credits = resolve_artist_credits(
+            pool,
+            &library.owner_instance_id,
+            &meta.effective_artists(),
+            &meta.artist,
+            meta.musicbrainz_artist_id.as_deref(),
+            cover_art_id.as_deref(),
+        )
+        .await?;
+        let artist_id = track_artist_credits[0].0.clone();
+
         let album_id = find_or_create_album(
             pool,
             &library,
@@ -1498,6 +1545,7 @@ pub async fn apply_import_job(
             meta.musicbrainz_album_id.as_deref(),
         )
         .await?;
+        sync_album_artists(pool, &album_id, &album_artist_credits).await?;
         published_album_id = Some(album_id.clone());
 
         let track_id = Uuid::new_v4().to_string();
@@ -1528,6 +1576,8 @@ pub async fn apply_import_job(
         .bind(&pub_now)
         .execute(pool)
         .await?;
+
+        sync_track_artists(pool, &track_id, &track_artist_credits).await?;
 
         sqlx::query(
             "INSERT INTO audio_sources
@@ -1569,8 +1619,8 @@ pub async fn apply_import_job(
         emit_published_changelog(
             pool,
             &library,
-            &artist_id,
-            &album_artist_id,
+            &track_artist_credits,
+            &album_artist_credits,
             &album_id,
             &track_id,
             meta,
@@ -1608,8 +1658,8 @@ pub async fn apply_import_job(
 async fn emit_published_changelog(
     pool: &SqlitePool,
     library: &LibraryRow,
-    artist_id: &str,
-    album_artist_id: &str,
+    track_artist_credits: &[(String, String)],
+    album_artist_credits: &[(String, String)],
     album_id: &str,
     track_id: &str,
     meta: &ItemMetaSnapshot,
@@ -1618,28 +1668,38 @@ async fn emit_published_changelog(
     src_ver: &str,
     now: &str,
 ) {
-    let artist_json = serde_json::json!({
-        "kind": "artist",
-        "id": artist_id,
-        "name": meta.artist,
-    })
-    .to_string();
-    let _ = sqlx::query(
-        "INSERT INTO library_changelog (library_id, op, entity_kind, entity_id, payload_json, created_at)
-         VALUES (?, 'upsert', 'artist', ?, ?, ?)",
-    )
-    .bind(&library.id)
-    .bind(artist_id)
-    .bind(&artist_json)
-    .bind(now)
-    .execute(pool)
-    .await;
+    let mut emitted_artists: HashSet<&str> = HashSet::new();
+    for (aid, aname) in album_artist_credits.iter().chain(track_artist_credits.iter()) {
+        if !emitted_artists.insert(aid.as_str()) {
+            continue;
+        }
+        let artist_json = serde_json::json!({
+            "kind": "artist",
+            "id": aid,
+            "name": aname,
+        })
+        .to_string();
+        let _ = sqlx::query(
+            "INSERT INTO library_changelog (library_id, op, entity_kind, entity_id, payload_json, created_at)
+             VALUES (?, 'upsert', 'artist', ?, ?, ?)",
+        )
+        .bind(&library.id)
+        .bind(aid)
+        .bind(&artist_json)
+        .bind(now)
+        .execute(pool)
+        .await;
+    }
 
+    let release_credits: Vec<_> = album_artist_credits
+        .iter()
+        .map(|(aid, name)| serde_json::json!({ "artist_id": aid, "name": name, "role": "album_artist" }))
+        .collect();
     let release_json = serde_json::json!({
         "kind": "release",
         "id": album_id,
         "title": meta.album,
-        "credits": [{ "artist_id": album_artist_id, "name": meta.album_artist, "role": "album_artist" }],
+        "credits": release_credits,
         "year": meta.year,
         "genre": meta.genre,
         "artwork_id": cover_art_id,
@@ -1657,6 +1717,10 @@ async fn emit_published_changelog(
     .execute(pool)
     .await;
 
+    let track_credits: Vec<_> = track_artist_credits
+        .iter()
+        .map(|(aid, name)| serde_json::json!({ "artist_id": aid, "name": name, "role": "artist" }))
+        .collect();
     let track_json = serde_json::json!({
         "kind": "track",
         "id": track_id,
@@ -1664,7 +1728,7 @@ async fn emit_published_changelog(
         "release_id": album_id,
         "disc": meta.disc_number,
         "number": meta.track_number,
-        "credits": [{ "artist_id": artist_id, "name": meta.artist, "role": "artist" }],
+        "credits": track_credits,
         "duration_ms": meta.duration_ms,
         "genre": meta.genre,
         "artwork_id": cover_art_id,
@@ -1706,7 +1770,10 @@ fn resolve_item_metadata(
 
     if let Some(cand) = selected_cand {
         meta.album = cand.release_title.clone();
-        meta.album_artist = cand.album_artist.clone();
+        if !cand.album_artist.eq_ignore_ascii_case(&meta.album_artist) {
+            meta.album_artists = split_artist_names(&cand.album_artist);
+            meta.album_artist = cand.album_artist.clone();
+        }
         if cand.year.is_some() {
             meta.year = cand.year;
         }
@@ -1715,7 +1782,10 @@ fn resolve_item_metadata(
         }
         if let Some(m) = cand_mappings.get(&item.id) {
             meta.title = m.title.clone();
-            meta.artist = m.artist.clone();
+            if !m.artist.eq_ignore_ascii_case(&meta.artist) {
+                meta.artists = split_artist_names(&m.artist);
+                meta.artist = m.artist.clone();
+            }
             if m.track_number.is_some() {
                 meta.track_number = m.track_number;
             }

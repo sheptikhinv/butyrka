@@ -5,7 +5,7 @@ use lofty::file::FileType;
 use lofty::picture::PictureType;
 use lofty::prelude::*;
 use lofty::probe::Probe;
-use lofty::tag::{ItemKey, Tag};
+use lofty::tag::{ItemKey, ItemValue, Tag, TagItem, TagType};
 use serde::{Deserialize, Serialize};
 
 use crate::error::MediaError;
@@ -46,6 +46,10 @@ pub struct TagWriteSpec {
     pub title: Option<String>,
     pub artist: Option<String>,
     pub album_artist: Option<String>,
+    #[serde(default)]
+    pub artists: Option<Vec<String>>,
+    #[serde(default)]
+    pub album_artists: Option<Vec<String>>,
     pub album: Option<String>,
     pub track_number: Option<u32>,
     pub disc_number: Option<u32>,
@@ -124,8 +128,19 @@ pub fn probe_and_read_tags(path: &Path) -> Result<ScannedMetadata, MediaError> {
         artists = collect_artists([primary_artist.as_ref()]);
     }
 
+    let artist_display_override = if artists.len() <= 1
+        && let Some(plural) = tag.map(|t| collect_plural_artist_tag(t, "ARTISTS"))
+        && plural.len() > 1
+    {
+        let existing_display = artists.first().cloned();
+        artists = plural;
+        existing_display
+    } else {
+        None
+    };
+
     let artist = if !artists.is_empty() {
-        artists.join(", ")
+        artist_display_override.unwrap_or_else(|| artists.join(", "))
     } else {
         let fallback = fallback_artist_from_path(path);
         artists.push(fallback.clone());
@@ -136,8 +151,18 @@ pub fn probe_and_read_tags(path: &Path) -> Result<ScannedMetadata, MediaError> {
         .map(|t| t.get_strings(&ItemKey::AlbumArtist).collect())
         .unwrap_or_default();
     let mut album_artists = collect_artists(raw_album_artists);
+    let album_artist_display_override = if album_artists.len() <= 1
+        && let Some(plural) = tag.map(|t| collect_plural_artist_tag(t, "ALBUMARTISTS"))
+        && plural.len() > 1
+    {
+        let existing_display = album_artists.first().cloned();
+        album_artists = plural;
+        existing_display
+    } else {
+        None
+    };
     let album_artist = if !album_artists.is_empty() {
-        album_artists.join(", ")
+        album_artist_display_override.unwrap_or_else(|| album_artists.join(", "))
     } else {
         album_artists = artists.clone();
         artist.clone()
@@ -272,16 +297,30 @@ pub fn write_tags(path: &Path, spec: &TagWriteSpec) -> Result<(), MediaError> {
     }
     .ok_or_else(|| MediaError::TagWrite("failed to access tag container".into()))?;
 
+    apply_tag_write_spec(tag, spec);
+
+    tag.save_to_path(path, WriteOptions::default())
+        .map_err(|e| MediaError::TagWrite(e.to_string()))?;
+
+    Ok(())
+}
+
+fn apply_tag_write_spec(tag: &mut Tag, spec: &TagWriteSpec) {
     if let Some(ref title) = spec.title {
         tag.set_title(title.clone());
     }
-    if let Some(ref artist) = spec.artist {
-        tag.set_artist(artist.clone());
-    }
-    if let Some(ref album_artist) = spec.album_artist {
-        tag.remove_key(&ItemKey::AlbumArtist);
-        tag.insert_text(ItemKey::AlbumArtist, album_artist.clone());
-    }
+    write_artist_key(
+        tag,
+        ItemKey::TrackArtist,
+        spec.artists.as_deref(),
+        spec.artist.as_deref(),
+    );
+    write_artist_key(
+        tag,
+        ItemKey::AlbumArtist,
+        spec.album_artists.as_deref(),
+        spec.album_artist.as_deref(),
+    );
     if let Some(ref album) = spec.album {
         tag.set_album(album.clone());
     }
@@ -297,11 +336,52 @@ pub fn write_tags(path: &Path, spec: &TagWriteSpec) -> Result<(), MediaError> {
     if let Some(ref genre) = spec.genre {
         tag.set_genre(genre.clone());
     }
+}
 
-    tag.save_to_path(path, WriteOptions::default())
-        .map_err(|e| MediaError::TagWrite(e.to_string()))?;
+fn write_artist_key(
+    tag: &mut Tag,
+    key: ItemKey,
+    explicit_list: Option<&[String]>,
+    display: Option<&str>,
+) {
+    let list: Vec<String> = match explicit_list {
+        Some(items) => collect_artists(items.iter().map(String::as_str)),
+        None => match display {
+            Some(raw) => split_artist_names(raw),
+            None => return,
+        },
+    };
+    if list.is_empty() {
+        return;
+    }
 
-    Ok(())
+    tag.remove_key(&key);
+    let supports_multi_frame = matches!(
+        tag.tag_type(),
+        TagType::VorbisComments | TagType::Ape | TagType::Mp4Ilst
+    );
+    if supports_multi_frame && list.len() > 1 {
+        for artist in list {
+            tag.push(TagItem::new(key.clone(), ItemValue::Text(artist)));
+        }
+    } else if list.len() > 1 {
+        // Semicolon preserves multi-artist separation across ID3/RIFF without breaking commas in band names.
+        tag.insert_text(key, list.join("; "));
+    } else {
+        tag.insert_text(key, list[0].clone());
+    }
+}
+
+fn collect_plural_artist_tag(tag: &Tag, key_name: &str) -> Vec<String> {
+    let raw: Vec<&str> = tag
+        .items()
+        .filter(|item| match item.key() {
+            ItemKey::Unknown(k) => k.eq_ignore_ascii_case(key_name),
+            _ => false,
+        })
+        .filter_map(|item| item.value().text())
+        .collect();
+    collect_artists(raw)
 }
 
 fn non_empty_item(tag: &Tag, key: &ItemKey) -> Option<String> {
@@ -387,6 +467,13 @@ fn format_info_for_file(file_type: FileType, path: &Path) -> (String, String, St
             (ext.clone(), ext, mime)
         }
     }
+}
+
+/// Splits a single artist tag value on explicit multi-value delimiters (`\0`, `;`, ` / `)
+/// while preserving band names containing commas, ampersands, or unspaced slashes
+/// (e.g. `AC/DC`, `Simon & Garfunkel`, `Earth, Wind & Fire`).
+pub fn split_artist_names(raw: &str) -> Vec<String> {
+    collect_artists([raw])
 }
 
 /// Splits multi-value artist frames cleanly while preserving band names containing
@@ -581,6 +668,8 @@ mod tests {
                 title: Some("Roygbiv".into()),
                 artist: Some("Boards of Canada".into()),
                 album_artist: Some("Boards of Canada".into()),
+                artists: None,
+                album_artists: None,
                 album: Some("MHTRTC".into()),
                 track_number: Some(7),
                 disc_number: Some(1),
@@ -599,5 +688,33 @@ mod tests {
         assert_eq!(updated.disc_number, Some(1));
         assert_eq!(updated.year, Some(1998));
         assert_eq!(updated.genre.as_deref(), Some("Electronic"));
+    }
+
+    #[test]
+    fn preserves_multi_artist_frames_on_vorbis_and_semicolon_on_single_frame_tags() {
+        let spec = TagWriteSpec {
+            title: Some("CULTURE".into()),
+            artist: Some("Aarne, Markul, Toxi$".into()),
+            album_artist: Some("Aarne, Toxi$".into()),
+            artists: Some(vec!["Aarne".into(), "Markul".into(), "Toxi$".into()]),
+            album_artists: Some(vec!["Aarne".into(), "Toxi$".into()]),
+            album: Some("SLAANG".into()),
+            track_number: Some(2),
+            disc_number: Some(1),
+            year: Some(2025),
+            genre: Some("Hip-Hop/Rap".into()),
+        };
+
+        let mut vorbis = Tag::new(TagType::VorbisComments);
+        apply_tag_write_spec(&mut vorbis, &spec);
+        let written_artists: Vec<&str> = vorbis.get_strings(&ItemKey::TrackArtist).collect();
+        let written_album_artists: Vec<&str> = vorbis.get_strings(&ItemKey::AlbumArtist).collect();
+        assert_eq!(written_artists, vec!["Aarne", "Markul", "Toxi$"]);
+        assert_eq!(written_album_artists, vec!["Aarne", "Toxi$"]);
+
+        let mut id3 = Tag::new(TagType::Id3v2);
+        apply_tag_write_spec(&mut id3, &spec);
+        let id3_artists: Vec<&str> = id3.get_strings(&ItemKey::TrackArtist).collect();
+        assert_eq!(collect_artists(id3_artists), vec!["Aarne", "Markul", "Toxi$"]);
     }
 }

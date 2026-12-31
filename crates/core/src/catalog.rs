@@ -207,8 +207,23 @@ pub async fn list_libraries_for_user(
                 .fetch_one(pool)
                 .await?;
         let (artist_count,): (i64,) = sqlx::query_as(
-            "SELECT COUNT(DISTINCT artist_id) FROM tracks WHERE library_id = ? AND is_available = 1 AND artist_id IS NOT NULL",
+            "SELECT COUNT(DISTINCT artist_id) FROM (
+                 SELECT artist_id FROM tracks WHERE library_id = ? AND is_available = 1 AND artist_id IS NOT NULL
+                 UNION
+                 SELECT ta.artist_id FROM track_artists ta
+                 JOIN tracks t ON t.id = ta.track_id
+                 WHERE t.library_id = ? AND t.is_available = 1
+                 UNION
+                 SELECT album_artist_id AS artist_id FROM albums WHERE library_id = ? AND is_available = 1 AND album_artist_id IS NOT NULL
+                 UNION
+                 SELECT aa.artist_id FROM album_artists aa
+                 JOIN albums al ON al.id = aa.album_id
+                 WHERE al.library_id = ? AND al.is_available = 1
+             )",
         )
+        .bind(&lib.id)
+        .bind(&lib.id)
+        .bind(&lib.id)
         .bind(&lib.id)
         .fetch_one(pool)
         .await?;
@@ -440,6 +455,42 @@ async fn hydrate_album_counts(
     Ok(out)
 }
 
+async fn count_albums_for_artist(
+    pool: &SqlitePool,
+    artist_id: &str,
+    allowed: &[String],
+) -> Result<i64, CoreError> {
+    let lib_ph = std::iter::repeat_n("?", allowed.len()).collect::<Vec<_>>().join(",");
+    let cnt_sql = format!(
+        "SELECT COUNT(DISTINCT al.id) FROM albums al
+         WHERE al.library_id IN ({lib_ph}) AND al.is_available = 1
+           AND (
+               al.album_artist_id = ?
+               OR EXISTS (SELECT 1 FROM album_artists aa WHERE aa.album_id = al.id AND aa.artist_id = ?)
+               OR EXISTS (
+                   SELECT 1 FROM tracks t
+                   WHERE t.album_id = al.id AND t.is_available = 1
+                     AND (
+                         t.artist_id = ?
+                         OR EXISTS (SELECT 1 FROM track_artists ta WHERE ta.track_id = t.id AND ta.artist_id = ?)
+                     )
+               )
+           )"
+    );
+    let mut cq = sqlx::query_as::<_, (i64,)>(&cnt_sql);
+    for lib in allowed {
+        cq = cq.bind(lib);
+    }
+    let (album_count,) = cq
+        .bind(artist_id)
+        .bind(artist_id)
+        .bind(artist_id)
+        .bind(artist_id)
+        .fetch_one(pool)
+        .await?;
+    Ok(album_count)
+}
+
 pub async fn list_artists_for_user(
     pool: &SqlitePool,
     user: &UserRow,
@@ -454,11 +505,19 @@ pub async fn list_artists_for_user(
         "SELECT ar.* FROM artists ar
          WHERE EXISTS (
              SELECT 1 FROM albums al
-             WHERE al.album_artist_id = ar.id AND al.library_id IN ({lib_ph}) AND al.is_available = 1
+             WHERE al.library_id IN ({lib_ph}) AND al.is_available = 1
+               AND (
+                   al.album_artist_id = ar.id
+                   OR EXISTS (SELECT 1 FROM album_artists aa WHERE aa.album_id = al.id AND aa.artist_id = ar.id)
+               )
          )
          OR EXISTS (
              SELECT 1 FROM tracks t
-             WHERE t.artist_id = ar.id AND t.library_id IN ({lib_ph}) AND t.is_available = 1
+             WHERE t.library_id IN ({lib_ph}) AND t.is_available = 1
+               AND (
+                   t.artist_id = ar.id
+                   OR EXISTS (SELECT 1 FROM track_artists ta WHERE ta.track_id = t.id AND ta.artist_id = ar.id)
+               )
          )
          ORDER BY ar.sort_name ASC"
     );
@@ -473,14 +532,7 @@ pub async fn list_artists_for_user(
 
     let mut out = Vec::with_capacity(artists.len());
     for artist in artists {
-        let cnt_sql = format!(
-            "SELECT COUNT(*) FROM albums WHERE album_artist_id = ? AND library_id IN ({lib_ph}) AND is_available = 1"
-        );
-        let mut cq = sqlx::query_as::<_, (i64,)>(&cnt_sql).bind(&artist.id);
-        for lib in &allowed {
-            cq = cq.bind(lib);
-        }
-        let (album_count,) = cq.fetch_one(pool).await?;
+        let album_count = count_albums_for_artist(pool, &artist.id, &allowed).await?;
         out.push(ArtistWithCounts { artist, album_count });
     }
     Ok(out)
@@ -503,26 +555,62 @@ pub async fn get_artist_for_user(
         .ok_or_else(|| CoreError::NotFound(format!("artist '{artist_id}' not found")))?;
 
     let alb_sql = format!(
-        "SELECT * FROM albums
-         WHERE album_artist_id = ? AND library_id IN ({lib_ph}) AND is_available = 1
-         ORDER BY COALESCE(year, 9999) ASC, sort_title ASC"
+        "SELECT al.* FROM albums al
+         WHERE al.library_id IN ({lib_ph}) AND al.is_available = 1
+           AND (
+               al.album_artist_id = ?
+               OR EXISTS (SELECT 1 FROM album_artists aa WHERE aa.album_id = al.id AND aa.artist_id = ?)
+               OR EXISTS (
+                   SELECT 1 FROM tracks t
+                   WHERE t.album_id = al.id AND t.is_available = 1
+                     AND (
+                         t.artist_id = ?
+                         OR EXISTS (SELECT 1 FROM track_artists ta WHERE ta.track_id = t.id AND ta.artist_id = ?)
+                     )
+               )
+           )
+         ORDER BY
+           CASE
+             WHEN al.album_artist_id = ?
+               OR EXISTS (SELECT 1 FROM album_artists aa WHERE aa.album_id = al.id AND aa.artist_id = ?)
+             THEN 0 ELSE 1
+           END ASC,
+           COALESCE(al.year, 9999) ASC,
+           al.sort_title ASC"
     );
-    let mut aq = sqlx::query_as::<_, AlbumRow>(&alb_sql).bind(artist_id);
+    let mut aq = sqlx::query_as::<_, AlbumRow>(&alb_sql);
     for lib in &allowed {
         aq = aq.bind(lib);
     }
-    let albums = hydrate_album_counts(pool, aq.fetch_all(pool).await?).await?;
+    let albums = hydrate_album_counts(
+        pool,
+        aq.bind(artist_id)
+            .bind(artist_id)
+            .bind(artist_id)
+            .bind(artist_id)
+            .bind(artist_id)
+            .bind(artist_id)
+            .fetch_all(pool)
+            .await?,
+    )
+    .await?;
 
     // Check if artist is visible in at least one accessible album or track
     if albums.is_empty() {
         let tr_sql = format!(
-            "SELECT 1 FROM tracks WHERE artist_id = ? AND library_id IN ({lib_ph}) AND is_available = 1 LIMIT 1"
+            "SELECT 1 FROM tracks t
+             WHERE t.library_id IN ({lib_ph}) AND t.is_available = 1
+               AND (
+                   t.artist_id = ?
+                   OR EXISTS (SELECT 1 FROM track_artists ta WHERE ta.track_id = t.id AND ta.artist_id = ?)
+               )
+             LIMIT 1"
         );
-        let mut tq = sqlx::query_as::<_, (i64,)>(&tr_sql).bind(artist_id);
+        let mut tq = sqlx::query_as::<_, (i64,)>(&tr_sql);
         for lib in &allowed {
             tq = tq.bind(lib);
         }
-        if tq.fetch_optional(pool).await?.is_none() {
+        if tq.bind(artist_id).bind(artist_id).fetch_optional(pool).await?.is_none() {
             return Err(CoreError::NotFound(format!("artist '{artist_id}' not found")));
         }
     }
@@ -731,10 +819,28 @@ pub async fn search_for_user(
         let rows = if trimmed.is_empty() {
             let sql = format!(
                 "SELECT ar.* FROM artists ar
-                 WHERE EXISTS (SELECT 1 FROM tracks t WHERE t.artist_id = ar.id AND t.library_id IN ({lib_ph}) AND t.is_available = 1)
+                 WHERE EXISTS (
+                     SELECT 1 FROM albums al
+                     WHERE al.library_id IN ({lib_ph}) AND al.is_available = 1
+                       AND (
+                           al.album_artist_id = ar.id
+                           OR EXISTS (SELECT 1 FROM album_artists aa WHERE aa.album_id = al.id AND aa.artist_id = ar.id)
+                       )
+                 )
+                 OR EXISTS (
+                     SELECT 1 FROM tracks t
+                     WHERE t.library_id IN ({lib_ph}) AND t.is_available = 1
+                       AND (
+                           t.artist_id = ar.id
+                           OR EXISTS (SELECT 1 FROM track_artists ta WHERE ta.track_id = t.id AND ta.artist_id = ar.id)
+                       )
+                 )
                  ORDER BY ar.sort_name ASC LIMIT ? OFFSET ?"
             );
             let mut q = sqlx::query_as::<_, ArtistRow>(&sql);
+            for lib in &allowed {
+                q = q.bind(lib);
+            }
             for lib in &allowed {
                 q = q.bind(lib);
             }
@@ -746,8 +852,22 @@ pub async fn search_for_user(
             let sql = format!(
                 "SELECT DISTINCT ar.* FROM artists ar
                  WHERE (
-                     EXISTS (SELECT 1 FROM albums al WHERE al.album_artist_id = ar.id AND al.library_id IN ({lib_ph}) AND al.is_available = 1)
-                     OR EXISTS (SELECT 1 FROM tracks t WHERE t.artist_id = ar.id AND t.library_id IN ({lib_ph}) AND t.is_available = 1)
+                     EXISTS (
+                         SELECT 1 FROM albums al
+                         WHERE al.library_id IN ({lib_ph}) AND al.is_available = 1
+                           AND (
+                               al.album_artist_id = ar.id
+                               OR EXISTS (SELECT 1 FROM album_artists aa WHERE aa.album_id = al.id AND aa.artist_id = ar.id)
+                           )
+                     )
+                     OR EXISTS (
+                         SELECT 1 FROM tracks t
+                         WHERE t.library_id IN ({lib_ph}) AND t.is_available = 1
+                           AND (
+                               t.artist_id = ar.id
+                               OR EXISTS (SELECT 1 FROM track_artists ta WHERE ta.track_id = t.id AND ta.artist_id = ar.id)
+                           )
+                     )
                  )
                  AND (LOWER(ar.name) LIKE ? OR LOWER(ar.sort_name) LIKE ?)
                  ORDER BY ar.sort_name ASC
@@ -770,14 +890,7 @@ pub async fn search_for_user(
 
         let mut out = Vec::with_capacity(rows.len());
         for ar in rows {
-            let cnt_sql = format!(
-                "SELECT COUNT(*) FROM albums WHERE album_artist_id = ? AND library_id IN ({lib_ph}) AND is_available = 1"
-            );
-            let mut cq = sqlx::query_as::<_, (i64,)>(&cnt_sql).bind(&ar.id);
-            for lib in &allowed {
-                cq = cq.bind(lib);
-            }
-            let (album_count,) = cq.fetch_one(pool).await?;
+            let album_count = count_albums_for_artist(pool, &ar.id, &allowed).await?;
             out.push(ArtistWithCounts {
                 artist: ar,
                 album_count,

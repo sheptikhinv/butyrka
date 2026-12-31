@@ -105,13 +105,45 @@ pub async fn build_library_snapshot(
     // Collect referenced artist & artwork IDs first so records resolve cleanly in order
     let mut artist_ids = Vec::new();
     let mut artwork_ids = Vec::new();
+    let mut album_credit_map: HashMap<String, Vec<CatalogCredit>> = HashMap::new();
+    let mut track_credit_map: HashMap<String, Vec<CatalogCredit>> = HashMap::new();
 
     for al in &albums {
-        if let Some(ref aid) = al.album_artist_id
-            && seen_artists.insert(aid.clone())
-        {
-            artist_ids.push(aid.clone());
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT aa.artist_id, ar.name, aa.role
+             FROM album_artists aa
+             JOIN artists ar ON ar.id = aa.artist_id
+             WHERE aa.album_id = ?
+             ORDER BY aa.position ASC",
+        )
+        .bind(&al.id)
+        .fetch_all(pool)
+        .await?;
+        let mut credits = Vec::new();
+        for (aid, name, role) in rows {
+            if seen_artists.insert(aid.clone()) {
+                artist_ids.push(aid.clone());
+            }
+            credits.push(CatalogCredit {
+                artist_id: aid,
+                name,
+                role,
+            });
         }
+        if credits.is_empty()
+            && let Some(ref aid) = al.album_artist_id
+        {
+            if seen_artists.insert(aid.clone()) {
+                artist_ids.push(aid.clone());
+            }
+            credits.push(CatalogCredit {
+                artist_id: aid.clone(),
+                name: al.album_artist_name.clone(),
+                role: "album_artist".into(),
+            });
+        }
+        album_credit_map.insert(al.id.clone(), credits);
+
         if let Some(ref cov) = al.cover_art_id
             && seen_artworks.insert(cov.clone())
         {
@@ -119,11 +151,41 @@ pub async fn build_library_snapshot(
         }
     }
     for tr in &tracks {
-        if let Some(ref aid) = tr.artist_id
-            && seen_artists.insert(aid.clone())
-        {
-            artist_ids.push(aid.clone());
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT ta.artist_id, ar.name, ta.role
+             FROM track_artists ta
+             JOIN artists ar ON ar.id = ta.artist_id
+             WHERE ta.track_id = ?
+             ORDER BY ta.position ASC",
+        )
+        .bind(&tr.id)
+        .fetch_all(pool)
+        .await?;
+        let mut credits = Vec::new();
+        for (aid, name, role) in rows {
+            if seen_artists.insert(aid.clone()) {
+                artist_ids.push(aid.clone());
+            }
+            credits.push(CatalogCredit {
+                artist_id: aid,
+                name,
+                role,
+            });
         }
+        if credits.is_empty()
+            && let Some(ref aid) = tr.artist_id
+        {
+            if seen_artists.insert(aid.clone()) {
+                artist_ids.push(aid.clone());
+            }
+            credits.push(CatalogCredit {
+                artist_id: aid.clone(),
+                name: tr.artist_name.clone(),
+                role: "artist".into(),
+            });
+        }
+        track_credit_map.insert(tr.id.clone(), credits);
+
         if let Some(ref cov) = tr.cover_art_id
             && seen_artworks.insert(cov.clone())
         {
@@ -158,15 +220,7 @@ pub async fn build_library_snapshot(
     }
 
     for al in albums {
-        let credits = if let Some(ref aid) = al.album_artist_id {
-            vec![CatalogCredit {
-                artist_id: aid.clone(),
-                name: al.album_artist_name.clone(),
-                role: "album_artist".into(),
-            }]
-        } else {
-            Vec::new()
-        };
+        let credits = album_credit_map.remove(&al.id).unwrap_or_default();
         records.push(CatalogRecord::Release {
             id: al.id,
             title: al.title,
@@ -194,15 +248,15 @@ pub async fn build_library_snapshot(
         .fetch_optional(pool)
         .await?;
 
-        let (eff_title, eff_artist, eff_track, eff_disc, eff_genre) = match ov {
+        let (eff_title, eff_artist_override, eff_track, eff_disc, eff_genre) = match ov {
             Some((t, a, tn, dn, g)) => (
                 t.unwrap_or(tr.title),
-                a.unwrap_or(tr.artist_name),
+                a,
                 tn.or(tr.track_number),
                 dn.or(tr.disc_number),
                 g.or(tr.genre),
             ),
-            None => (tr.title, tr.artist_name, tr.track_number, tr.disc_number, tr.genre),
+            None => (tr.title, None, tr.track_number, tr.disc_number, tr.genre),
         };
 
         let Some(src) = sqlx::query_as::<_, AudioSourceRow>(
@@ -215,15 +269,12 @@ pub async fn build_library_snapshot(
             continue;
         };
 
-        let credits = if let Some(ref aid) = tr.artist_id {
-            vec![CatalogCredit {
-                artist_id: aid.clone(),
-                name: eff_artist.clone(),
-                role: "artist".into(),
-            }]
-        } else {
-            Vec::new()
-        };
+        let mut credits = track_credit_map.remove(&tr.id).unwrap_or_default();
+        if let Some(ref ov_artist) = eff_artist_override
+            && credits.len() == 1
+        {
+            credits[0].name = ov_artist.clone();
+        }
 
         records.push(CatalogRecord::Track {
             id: tr.id,
@@ -373,18 +424,26 @@ pub async fn apply_snapshot(
             musicbrainz_release_id,
         } = rec
         {
-            let primary_credit = credits.first();
-            let (local_artist_id, artist_name) = match primary_credit {
-                Some(c) => {
-                    if let Some((lid, nm)) = artist_map.get(&c.artist_id) {
-                        (Some(lid.clone()), nm.clone())
-                    } else {
-                        let lid = upsert_remote_artist(pool, origin, &c.artist_id, &c.name, &now).await?;
-                        artist_map.insert(c.artist_id.clone(), (lid.clone(), c.name.clone()));
-                        (Some(lid), c.name.clone())
-                    }
-                }
-                None => (None, "Unknown Artist".to_string()),
+            let mut resolved_credits: Vec<(String, String)> = Vec::new();
+            for c in credits {
+                let (lid, nm) = if let Some((lid, nm)) = artist_map.get(&c.artist_id) {
+                    (lid.clone(), nm.clone())
+                } else {
+                    let lid = upsert_remote_artist(pool, origin, &c.artist_id, &c.name, &now).await?;
+                    artist_map.insert(c.artist_id.clone(), (lid.clone(), c.name.clone()));
+                    (lid, c.name.clone())
+                };
+                resolved_credits.push((lid, nm));
+            }
+            let local_artist_id = resolved_credits.first().map(|(lid, _)| lid.clone());
+            let artist_name = if resolved_credits.is_empty() {
+                "Unknown Artist".to_string()
+            } else {
+                resolved_credits
+                    .iter()
+                    .map(|(_, nm)| nm.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             };
             let local_art = artwork_id
                 .as_ref()
@@ -405,6 +464,8 @@ pub async fn apply_snapshot(
                 &now,
             )
             .await?;
+            butyrka_core::scanner::sync_album_artists(pool, &local_album_id, &resolved_credits)
+                .await?;
             album_map.insert(id.clone(), (local_album_id, title.clone()));
         }
     }
@@ -427,18 +488,26 @@ pub async fn apply_snapshot(
         } = rec
         {
             seen_remote_track_ids.insert(id.clone());
-            let primary_credit = credits.first();
-            let (local_artist_id, artist_name) = match primary_credit {
-                Some(c) => {
-                    if let Some((lid, nm)) = artist_map.get(&c.artist_id) {
-                        (Some(lid.clone()), nm.clone())
-                    } else {
-                        let lid = upsert_remote_artist(pool, origin, &c.artist_id, &c.name, &now).await?;
-                        artist_map.insert(c.artist_id.clone(), (lid.clone(), c.name.clone()));
-                        (Some(lid), c.name.clone())
-                    }
-                }
-                None => (None, "Unknown Artist".to_string()),
+            let mut resolved_credits: Vec<(String, String)> = Vec::new();
+            for c in credits {
+                let (lid, nm) = if let Some((lid, nm)) = artist_map.get(&c.artist_id) {
+                    (lid.clone(), nm.clone())
+                } else {
+                    let lid = upsert_remote_artist(pool, origin, &c.artist_id, &c.name, &now).await?;
+                    artist_map.insert(c.artist_id.clone(), (lid.clone(), c.name.clone()));
+                    (lid, c.name.clone())
+                };
+                resolved_credits.push((lid, nm));
+            }
+            let local_artist_id = resolved_credits.first().map(|(lid, _)| lid.clone());
+            let artist_name = if resolved_credits.is_empty() {
+                "Unknown Artist".to_string()
+            } else {
+                resolved_credits
+                    .iter()
+                    .map(|(_, nm)| nm.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             };
             let (local_album_id, album_title) = release_id
                 .as_ref()
@@ -450,7 +519,7 @@ pub async fn apply_snapshot(
                 .and_then(|aid| artwork_map.get(aid))
                 .cloned();
 
-            upsert_remote_track(
+            let local_track_id = upsert_remote_track(
                 pool,
                 grant,
                 id,
@@ -470,6 +539,8 @@ pub async fn apply_snapshot(
                 &now,
             )
             .await?;
+            butyrka_core::scanner::sync_track_artists(pool, &local_track_id, &resolved_credits)
+                .await?;
         }
     }
 
@@ -549,18 +620,27 @@ pub async fn apply_changes(
                     artwork_id,
                     musicbrainz_release_id,
                 } => {
-                    let (aid, aname) = match credits.first() {
-                        Some(c) => {
-                            let lid = upsert_remote_artist(pool, origin, &c.artist_id, &c.name, &now).await?;
-                            (Some(lid), c.name.clone())
-                        }
-                        None => (None, "Unknown Artist".to_string()),
+                    let mut resolved_credits: Vec<(String, String)> = Vec::new();
+                    for c in credits {
+                        let lid =
+                            upsert_remote_artist(pool, origin, &c.artist_id, &c.name, &now).await?;
+                        resolved_credits.push((lid, c.name.clone()));
+                    }
+                    let aid = resolved_credits.first().map(|(lid, _)| lid.clone());
+                    let aname = if resolved_credits.is_empty() {
+                        "Unknown Artist".to_string()
+                    } else {
+                        resolved_credits
+                            .iter()
+                            .map(|(_, nm)| nm.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     };
                     let art_id = match artwork_id {
                         Some(rid) => lookup_local_artwork_id(pool, origin, rid).await?,
                         None => None,
                     };
-                    upsert_remote_album(
+                    let local_album_id = upsert_remote_album(
                         pool,
                         origin,
                         local_lib_id,
@@ -573,6 +653,12 @@ pub async fn apply_changes(
                         art_id.as_deref(),
                         musicbrainz_release_id.as_deref(),
                         &now,
+                    )
+                    .await?;
+                    butyrka_core::scanner::sync_album_artists(
+                        pool,
+                        &local_album_id,
+                        &resolved_credits,
                     )
                     .await?;
                 }
@@ -590,12 +676,21 @@ pub async fn apply_changes(
                     available,
                     source,
                 } => {
-                    let (aid, aname) = match credits.first() {
-                        Some(c) => {
-                            let lid = upsert_remote_artist(pool, origin, &c.artist_id, &c.name, &now).await?;
-                            (Some(lid), c.name.clone())
-                        }
-                        None => (None, "Unknown Artist".to_string()),
+                    let mut resolved_credits: Vec<(String, String)> = Vec::new();
+                    for c in credits {
+                        let lid =
+                            upsert_remote_artist(pool, origin, &c.artist_id, &c.name, &now).await?;
+                        resolved_credits.push((lid, c.name.clone()));
+                    }
+                    let aid = resolved_credits.first().map(|(lid, _)| lid.clone());
+                    let aname = if resolved_credits.is_empty() {
+                        "Unknown Artist".to_string()
+                    } else {
+                        resolved_credits
+                            .iter()
+                            .map(|(_, nm)| nm.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     };
                     let (alb_id, alb_title) = match release_id {
                         Some(rid) => lookup_local_album(pool, origin, rid).await?,
@@ -605,7 +700,7 @@ pub async fn apply_changes(
                         Some(rid) => lookup_local_artwork_id(pool, origin, rid).await?,
                         None => None,
                     };
-                    upsert_remote_track(
+                    let local_track_id = upsert_remote_track(
                         pool,
                         grant,
                         id,
@@ -623,6 +718,12 @@ pub async fn apply_changes(
                         *available,
                         source,
                         &now,
+                    )
+                    .await?;
+                    butyrka_core::scanner::sync_track_artists(
+                        pool,
+                        &local_track_id,
+                        &resolved_credits,
                     )
                     .await?;
                 }

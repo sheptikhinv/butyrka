@@ -12,7 +12,7 @@ use butyrka_db::models::{AudioSourceRow, LibraryRow, ScanJobRow};
 use butyrka_db::search::upsert_track_fts;
 use butyrka_media::{
     find_folder_cover, hash_file_blake3, is_supported_audio_file, probe_and_read_tags,
-    store_artwork, ScannedMetadata,
+    split_artist_names, store_artwork, ScannedMetadata,
 };
 
 use crate::error::CoreError;
@@ -326,6 +326,20 @@ pub async fn scan_library(ctx: &CoreContext, library_id: &str) -> Result<ScanJob
     .execute(pool)
     .await?;
 
+    // Prune local artist rows no longer referenced by any album, track, credit, or favorite
+    sqlx::query(
+        "DELETE FROM artists
+         WHERE origin_instance_id = ?
+           AND NOT EXISTS (SELECT 1 FROM albums al WHERE al.album_artist_id = artists.id)
+           AND NOT EXISTS (SELECT 1 FROM album_artists aa WHERE aa.artist_id = artists.id)
+           AND NOT EXISTS (SELECT 1 FROM tracks t WHERE t.artist_id = artists.id)
+           AND NOT EXISTS (SELECT 1 FROM track_artists ta WHERE ta.artist_id = artists.id)
+           AND NOT EXISTS (SELECT 1 FROM favorites f WHERE f.item_type = 'artist' AND f.item_id = artists.id)",
+    )
+    .bind(&library.owner_instance_id)
+    .execute(pool)
+    .await?;
+
     sqlx::query("UPDATE libraries SET last_scanned_at = ?, updated_at = ? WHERE id = ?")
         .bind(&now)
         .bind(&now)
@@ -484,6 +498,87 @@ pub async fn find_or_create_artist(
     Ok(id)
 }
 
+pub async fn resolve_artist_credits(
+    pool: &SqlitePool,
+    origin_instance_id: &str,
+    names: &[String],
+    fallback_display: &str,
+    primary_mbid: Option<&str>,
+    cover_art_id: Option<&str>,
+) -> Result<Vec<(String, String)>, CoreError> {
+    let mut parsed: Vec<String> = Vec::new();
+    for raw in names {
+        for part in split_artist_names(raw) {
+            if !parsed.iter().any(|existing| existing.eq_ignore_ascii_case(&part)) {
+                parsed.push(part);
+            }
+        }
+    }
+    if parsed.is_empty() {
+        for part in split_artist_names(fallback_display) {
+            if !parsed.iter().any(|existing| existing.eq_ignore_ascii_case(&part)) {
+                parsed.push(part);
+            }
+        }
+    }
+    if parsed.is_empty() {
+        parsed.push("Unknown Artist".to_string());
+    }
+
+    let mut credits = Vec::with_capacity(parsed.len());
+    for (idx, name) in parsed.into_iter().enumerate() {
+        let mbid = if idx == 0 { primary_mbid } else { None };
+        let id =
+            find_or_create_artist(pool, origin_instance_id, &name, mbid, cover_art_id).await?;
+        credits.push((id, name));
+    }
+    Ok(credits)
+}
+
+pub async fn sync_album_artists(
+    pool: &SqlitePool,
+    album_id: &str,
+    credits: &[(String, String)],
+) -> Result<(), CoreError> {
+    sqlx::query("DELETE FROM album_artists WHERE album_id = ? AND role = 'album_artist'")
+        .bind(album_id)
+        .execute(pool)
+        .await?;
+    for (pos, (artist_id, _)) in credits.iter().enumerate() {
+        sqlx::query(
+            "INSERT OR IGNORE INTO album_artists (album_id, artist_id, role, position) VALUES (?, ?, 'album_artist', ?)",
+        )
+        .bind(album_id)
+        .bind(artist_id)
+        .bind(pos as i64)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn sync_track_artists(
+    pool: &SqlitePool,
+    track_id: &str,
+    credits: &[(String, String)],
+) -> Result<(), CoreError> {
+    sqlx::query("DELETE FROM track_artists WHERE track_id = ? AND role = 'artist'")
+        .bind(track_id)
+        .execute(pool)
+        .await?;
+    for (pos, (artist_id, _)) in credits.iter().enumerate() {
+        sqlx::query(
+            "INSERT OR IGNORE INTO track_artists (track_id, artist_id, role, position) VALUES (?, ?, 'artist', ?)",
+        )
+        .bind(track_id)
+        .bind(artist_id)
+        .bind(pos as i64)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn find_or_create_album(
     pool: &SqlitePool,
@@ -513,13 +608,15 @@ pub async fn find_or_create_album(
         let now = Utc::now().to_rfc3339();
         sqlx::query(
             "UPDATE albums
-             SET cover_art_id = COALESCE(cover_art_id, ?),
+             SET album_artist_id = ?,
+                 cover_art_id = COALESCE(cover_art_id, ?),
                  year = COALESCE(year, ?),
                  genre = COALESCE(genre, ?),
                  is_available = 1,
                  updated_at = ?
              WHERE id = ?",
         )
+        .bind(album_artist_id)
         .bind(cover_art_id)
         .bind(year)
         .bind(genre)
@@ -572,26 +669,27 @@ async fn insert_new_track_and_source(
     content_hash: &str,
     cover_art_id: Option<&str>,
 ) -> Result<String, CoreError> {
-    let album_artist_id = find_or_create_artist(
+    let album_artist_credits = resolve_artist_credits(
         pool,
         &library.owner_instance_id,
+        &meta.album_artists,
         &meta.album_artist,
         meta.musicbrainz_artist_id.as_deref(),
         cover_art_id,
     )
     .await?;
-    let primary_artist_id = if meta.artist.eq_ignore_ascii_case(&meta.album_artist) {
-        album_artist_id.clone()
-    } else {
-        find_or_create_artist(
-            pool,
-            &library.owner_instance_id,
-            &meta.artist,
-            meta.musicbrainz_artist_id.as_deref(),
-            cover_art_id,
-        )
-        .await?
-    };
+    let album_artist_id = album_artist_credits[0].0.clone();
+
+    let track_artist_credits = resolve_artist_credits(
+        pool,
+        &library.owner_instance_id,
+        &meta.artists,
+        &meta.artist,
+        meta.musicbrainz_artist_id.as_deref(),
+        cover_art_id,
+    )
+    .await?;
+    let primary_artist_id = track_artist_credits[0].0.clone();
 
     let album_id = find_or_create_album(
         pool,
@@ -605,6 +703,7 @@ async fn insert_new_track_and_source(
         meta.musicbrainz_album_id.as_deref(),
     )
     .await?;
+    sync_album_artists(pool, &album_id, &album_artist_credits).await?;
 
     let track_id = Uuid::new_v4().to_string();
     let source_id = Uuid::new_v4().to_string();
@@ -635,18 +734,7 @@ async fn insert_new_track_and_source(
     .execute(pool)
     .await?;
 
-    // Multi-artist credits
-    for (pos, artist_credit) in meta.artists.iter().enumerate() {
-        let aid = find_or_create_artist(pool, &library.owner_instance_id, artist_credit, None, None).await?;
-        sqlx::query(
-            "INSERT OR IGNORE INTO track_artists (track_id, artist_id, role, position) VALUES (?, ?, 'artist', ?)",
-        )
-        .bind(&track_id)
-        .bind(&aid)
-        .bind(pos as i64)
-        .execute(pool)
-        .await?;
-    }
+    sync_track_artists(pool, &track_id, &track_artist_credits).await?;
 
     sqlx::query(
         "INSERT INTO audio_sources
@@ -688,12 +776,10 @@ async fn insert_new_track_and_source(
     append_track_upsert_changelog(
         pool,
         &library.id,
-        &primary_artist_id,
-        &meta.artist,
+        &track_artist_credits,
         &album_id,
         &meta.album,
-        &album_artist_id,
-        &meta.album_artist,
+        &album_artist_credits,
         meta.year,
         meta.genre.as_deref(),
         cover_art_id,
@@ -712,12 +798,10 @@ async fn insert_new_track_and_source(
 async fn append_track_upsert_changelog(
     pool: &SqlitePool,
     library_id: &str,
-    artist_id: &str,
-    artist_name: &str,
+    track_artist_credits: &[(String, String)],
     album_id: &str,
     album_title: &str,
-    album_artist_id: &str,
-    album_artist_name: &str,
+    album_artist_credits: &[(String, String)],
     year: Option<i64>,
     genre: Option<&str>,
     cover_art_id: Option<&str>,
@@ -727,22 +811,28 @@ async fn append_track_upsert_changelog(
     source_version: &str,
     now: &str,
 ) {
-    let artist_payload = serde_json::json!({
-        "kind": "artist",
-        "id": artist_id,
-        "name": artist_name,
-    })
-    .to_string();
-    let _ = sqlx::query(
-        "INSERT INTO library_changelog (library_id, op, entity_kind, entity_id, payload_json, created_at)
-         VALUES (?, 'upsert', 'artist', ?, ?, ?)",
-    )
-    .bind(library_id)
-    .bind(artist_id)
-    .bind(&artist_payload)
-    .bind(now)
-    .execute(pool)
-    .await;
+    let mut emitted_artists: HashSet<&str> = HashSet::new();
+    for (aid, aname) in album_artist_credits.iter().chain(track_artist_credits.iter()) {
+        if !emitted_artists.insert(aid.as_str()) {
+            continue;
+        }
+        let artist_payload = serde_json::json!({
+            "kind": "artist",
+            "id": aid,
+            "name": aname,
+        })
+        .to_string();
+        let _ = sqlx::query(
+            "INSERT INTO library_changelog (library_id, op, entity_kind, entity_id, payload_json, created_at)
+             VALUES (?, 'upsert', 'artist', ?, ?, ?)",
+        )
+        .bind(library_id)
+        .bind(aid)
+        .bind(&artist_payload)
+        .bind(now)
+        .execute(pool)
+        .await;
+    }
 
     if let Some(cov_id) = cover_art_id {
         let art_payload = serde_json::json!({
@@ -763,11 +853,15 @@ async fn append_track_upsert_changelog(
         .await;
     }
 
+    let release_credits: Vec<_> = album_artist_credits
+        .iter()
+        .map(|(aid, name)| serde_json::json!({ "artist_id": aid, "name": name, "role": "album_artist" }))
+        .collect();
     let release_payload = serde_json::json!({
         "kind": "release",
         "id": album_id,
         "title": album_title,
-        "credits": [{ "artist_id": album_artist_id, "name": album_artist_name, "role": "album_artist" }],
+        "credits": release_credits,
         "year": year,
         "genre": genre,
         "artwork_id": cover_art_id,
@@ -785,6 +879,10 @@ async fn append_track_upsert_changelog(
     .execute(pool)
     .await;
 
+    let track_credits: Vec<_> = track_artist_credits
+        .iter()
+        .map(|(aid, name)| serde_json::json!({ "artist_id": aid, "name": name, "role": "artist" }))
+        .collect();
     let track_payload = serde_json::json!({
         "kind": "track",
         "id": track_id,
@@ -792,7 +890,7 @@ async fn append_track_upsert_changelog(
         "release_id": album_id,
         "disc": meta.disc_number,
         "number": meta.track_number,
-        "credits": [{ "artist_id": artist_id, "name": artist_name, "role": "artist" }],
+        "credits": track_credits,
         "duration_ms": meta.duration_ms,
         "genre": genre,
         "artwork_id": cover_art_id,
@@ -828,26 +926,27 @@ async fn update_existing_track_and_source(
     content_hash: &str,
     cover_art_id: Option<&str>,
 ) -> Result<(), CoreError> {
-    let album_artist_id = find_or_create_artist(
+    let album_artist_credits = resolve_artist_credits(
         pool,
         &library.owner_instance_id,
+        &meta.album_artists,
         &meta.album_artist,
         meta.musicbrainz_artist_id.as_deref(),
         cover_art_id,
     )
     .await?;
-    let primary_artist_id = if meta.artist.eq_ignore_ascii_case(&meta.album_artist) {
-        album_artist_id.clone()
-    } else {
-        find_or_create_artist(
-            pool,
-            &library.owner_instance_id,
-            &meta.artist,
-            meta.musicbrainz_artist_id.as_deref(),
-            cover_art_id,
-        )
-        .await?
-    };
+    let album_artist_id = album_artist_credits[0].0.clone();
+
+    let track_artist_credits = resolve_artist_credits(
+        pool,
+        &library.owner_instance_id,
+        &meta.artists,
+        &meta.artist,
+        meta.musicbrainz_artist_id.as_deref(),
+        cover_art_id,
+    )
+    .await?;
+    let primary_artist_id = track_artist_credits[0].0.clone();
 
     let album_id = find_or_create_album(
         pool,
@@ -861,6 +960,7 @@ async fn update_existing_track_and_source(
         meta.musicbrainz_album_id.as_deref(),
     )
     .await?;
+    sync_album_artists(pool, &album_id, &album_artist_credits).await?;
 
     let now = Utc::now().to_rfc3339();
     sqlx::query(
@@ -888,6 +988,8 @@ async fn update_existing_track_and_source(
     .bind(&existing.track_id)
     .execute(pool)
     .await?;
+
+    sync_track_artists(pool, &existing.track_id, &track_artist_credits).await?;
 
     sqlx::query(
         "UPDATE audio_sources

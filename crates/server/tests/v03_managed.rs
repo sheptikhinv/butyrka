@@ -477,3 +477,255 @@ async fn v03_managed_libraries_release_check() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn multi_artist_splitting_in_external_and_managed_libraries() {
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().join("data");
+    let ext_root = dir.path().join("external");
+    let managed_root = dir.path().join("managed");
+    let inbox_dir = dir.path().join("inbox");
+    std::fs::create_dir_all(&ext_root).unwrap();
+    std::fs::create_dir_all(&managed_root).unwrap();
+    std::fs::create_dir_all(&inbox_dir).unwrap();
+
+    // External library track with semicolon-separated artists
+    std::fs::create_dir_all(ext_root.join("Duo")).unwrap();
+    let ext_file = ext_root.join("Duo/01 - Summer.flac");
+    generate_audio(
+        &ext_file,
+        "Summer",
+        "Host; slavagm",
+        "Unreleased",
+        "1",
+        "2025",
+        "Rap",
+        440,
+    );
+    butyrka_media::write_tags(
+        &ext_file,
+        &butyrka_media::TagWriteSpec {
+            title: Some("Summer".into()),
+            artists: Some(vec!["Host".into(), "slavagm".into()]),
+            album_artists: Some(vec!["Host".into(), "slavagm".into()]),
+            album: Some("Unreleased".into()),
+            track_number: Some(1),
+            year: Some(2025),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Managed inbox FLAC with multiple Vorbis ARTIST tags and ALBUMARTIST
+    let inbox_release = inbox_dir.join("SLAANG");
+    std::fs::create_dir_all(&inbox_release).unwrap();
+    let inbox_track = inbox_release.join("02 - CULTURE.flac");
+    generate_audio(
+        &inbox_track,
+        "CULTURE",
+        "Aarne",
+        "SLAANG",
+        "2",
+        "2025",
+        "Hip-Hop/Rap",
+        520,
+    );
+    butyrka_media::write_tags(
+        &inbox_track,
+        &butyrka_media::TagWriteSpec {
+            title: Some("CULTURE".into()),
+            artists: Some(vec!["Aarne".into(), "Markul".into(), "Toxi$".into()]),
+            album_artists: Some(vec!["Aarne".into(), "Toxi$".into()]),
+            album: Some("SLAANG".into()),
+            track_number: Some(2),
+            year: Some(2025),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let db = Database::connect(&data_dir.join("butyrka.db")).await.unwrap();
+    db.run_migrations().await.unwrap();
+    let core = CoreContext::initialize(db, data_dir.clone(), "Multi-Artist Test", 2, 1)
+        .await
+        .unwrap();
+    let cfg = ServerConfig {
+        data_dir: data_dir.clone(),
+        server_name: "Multi-Artist Test".into(),
+        ..Default::default()
+    };
+    let state = AppState::new(core.clone(), cfg, "0.3.0");
+    let app = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = Client::builder().no_proxy().build().unwrap();
+
+    let setup: Value = client
+        .post(format!("{base}/api/v1/setup/admin"))
+        .json(&json!({
+            "username": "admin",
+            "password": "password123"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let admin_tok = setup["token"].as_str().unwrap().to_string();
+
+    // Create and scan external library
+    let ext_lib: Value = client
+        .post(format!("{base}/api/v1/libraries"))
+        .bearer_auth(&admin_tok)
+        .json(&json!({
+            "name": "External",
+            "kind": "external",
+            "root_path": ext_root.to_string_lossy()
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ext_lib_id = ext_lib["library"]["id"].as_str().unwrap();
+    client
+        .post(format!("{base}/api/v1/libraries/{ext_lib_id}/scan?sync=true"))
+        .bearer_auth(&admin_tok)
+        .send()
+        .await
+        .unwrap();
+
+    // Create managed library with write_tags = true and import SLAANG
+    let mgd_lib: Value = client
+        .post(format!("{base}/api/v1/libraries"))
+        .bearer_auth(&admin_tok)
+        .json(&json!({
+            "name": "Managed",
+            "kind": "managed",
+            "root_path": managed_root.to_string_lossy()
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mgd_lib_id = mgd_lib["library"]["id"].as_str().unwrap();
+    client
+        .put(format!("{base}/api/v1/managed/libraries/{mgd_lib_id}/settings"))
+        .bearer_auth(&admin_tok)
+        .json(&json!({
+            "inbox_path": inbox_dir.to_string_lossy(),
+            "write_tags": true,
+            "enable_metadata_worker": false
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let scan_inbox: Value = client
+        .post(format!("{base}/api/v1/managed/libraries/{mgd_lib_id}/scan-inbox"))
+        .bearer_auth(&admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let job_id = scan_inbox["created_jobs"][0]["summary"]["id"]
+        .as_str()
+        .unwrap();
+    let applied: Value = client
+        .post(format!("{base}/api/v1/managed/jobs/{job_id}/apply"))
+        .bearer_auth(&admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(applied["job"]["summary"]["status"], "published");
+
+    // Verify placed FLAC preserved multi-valued Vorbis comments when write_tags = true
+    let placed_rel = applied["job"]["items"][0]["dest_relative_path"]
+        .as_str()
+        .unwrap();
+    let placed_meta = butyrka_media::probe_and_read_tags(&managed_root.join(placed_rel)).unwrap();
+    assert_eq!(placed_meta.artists, vec!["Aarne", "Markul", "Toxi$"]);
+    assert_eq!(placed_meta.album_artists, vec!["Aarne", "Toxi$"]);
+
+    // Verify artist index has ONLY individual artists (no combined comma-joined rows!)
+    let artists_res: Value = client
+        .get(format!("{base}/api/v1/catalog/artists"))
+        .bearer_auth(&admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let artists = artists_res["artists"].as_array().unwrap();
+    let mut names: Vec<&str> = artists
+        .iter()
+        .map(|a| a["name"].as_str().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["Aarne", "Host", "Markul", "Toxi$", "slavagm"]);
+
+    // Every individual artist (including featured artist Markul and co-artist slavagm) has 1 album!
+    for ar in artists {
+        let name = ar["name"].as_str().unwrap();
+        let id = ar["id"].as_str().unwrap();
+        assert_eq!(ar["album_count"], 1, "expected 1 album for artist {name}");
+        let detail: Value = client
+            .get(format!("{base}/api/v1/catalog/artists/{id}"))
+            .bearer_auth(&admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            detail["albums"].as_array().unwrap().len(),
+            1,
+            "artist detail for {name} should list their album"
+        );
+    }
+
+    // Triggering a rescan of the managed library must keep artists cleanly split!
+    client
+        .post(format!("{base}/api/v1/libraries/{mgd_lib_id}/scan?sync=true"))
+        .bearer_auth(&admin_tok)
+        .send()
+        .await
+        .unwrap();
+    let artists_after: Value = client
+        .get(format!("{base}/api/v1/catalog/artists"))
+        .bearer_auth(&admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut names_after: Vec<&str> = artists_after["artists"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["name"].as_str().unwrap())
+        .collect();
+    names_after.sort();
+    assert_eq!(
+        names_after,
+        vec!["Aarne", "Host", "Markul", "Toxi$", "slavagm"]
+    );
+
+    handle.abort();
+}
