@@ -1,0 +1,29 @@
+services:
+  butyrka:
+    environment:
+      BUTYRKA_PUBLIC_URL: "http://butyrka:4533"
+      BUTYRKA_ALLOW_INSECURE_FEDERATION_HTTP: "true"
+
+  butyrka-peer:
+    image: butyrka:0.3.0
+    container_name: butyrka-peer
+    restart: unless-stopped
+    user: "${BUTYRKA_UID:-1000}:${BUTYRKA_GID:-1000}"
+    ports:
+      - "0.0.0.0:4534:4533"
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    environment:
+      BUTYRKA_SERVER_NAME: "${BUTYRKA_PEER_SERVER_NAME:-Friend Archive}"
+      BUTYRKA_DATA_DIR: "/data"
+      BUTYRKA_BIND: "0.0.0.0:4533"
+      BUTYRKA_PUBLIC_URL: "http://butyrka-peer:4533"
+      BUTYRKA_ALLOW_INSECURE_FEDERATION_HTTP: "true"
+      BUTYRKA_METADATA_WORKER: "/usr/local/lib/butyrka/butyrka_metadata_worker.py"
+      RUST_LOG: "info,butyrka=info"
+    volumes:
+      - "${BUTYRKA_PEER_RUNTIME_DIR:-${HOME}/butyrka-peer-data}/data:/data"
+      - "${BUTYRKA_PEER_RUNTIME_DIR:-${HOME}/butyrka-peer-data}/music:/music:ro"
+      - "${BUTYRKA_PEER_RUNTIME_DIR:-${HOME}/butyrka-peer-data}/managed:/managed"
+      - "${BUTYRKA_PEER_RUNTIME_DIR:-${HOME}/butyrka-peer-data}/inbox:/inbox"
