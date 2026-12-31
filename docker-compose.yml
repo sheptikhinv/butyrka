@@ -1,19 +1,25 @@
 services:
   butyrka:
-    build: .
+    image: butyrka:0.3.0
+    build:
+      context: .
+      network: host
     container_name: butyrka
     restart: unless-stopped
+    user: "${BUTYRKA_UID:-1000}:${BUTYRKA_GID:-1000}"
     ports:
-      - "4533:4533"
+      - "0.0.0.0:4533:4533"
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
     environment:
-      BUTYRKA_SERVER_NAME: "Home Archive"
+      BUTYRKA_SERVER_NAME: "${BUTYRKA_SERVER_NAME:-Home Archive}"
       BUTYRKA_DATA_DIR: "/data"
       BUTYRKA_BIND: "0.0.0.0:4533"
+      BUTYRKA_METADATA_WORKER: "/usr/local/lib/butyrka/butyrka_metadata_worker.py"
       RUST_LOG: "info,butyrka=info"
     volumes:
-      - butyrka_data:/data
-      # Mount your music folders read-only under /music:
-      - ./music:/music:ro
-
-volumes:
-  butyrka_data:
+      - "${BUTYRKA_RUNTIME_DIR:-${HOME}/butyrka-data}/data:/data"
+      - "${BUTYRKA_RUNTIME_DIR:-${HOME}/butyrka-data}/music:/music:ro"
+      - "${BUTYRKA_RUNTIME_DIR:-${HOME}/butyrka-data}/managed:/managed"
+      - "${BUTYRKA_RUNTIME_DIR:-${HOME}/butyrka-data}/inbox:/inbox"

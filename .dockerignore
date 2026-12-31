@@ -1,0 +1,11 @@
+.git
+/target
+/data
+/music
+web/node_modules
+web/dist
+workers/metadata/.venv
+workers/metadata/__pycache__
+*.db
+*.db-shm
+*.db-wal
