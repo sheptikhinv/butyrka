@@ -1,0 +1,19 @@
+services:
+  butyrka:
+    build: .
+    container_name: butyrka
+    restart: unless-stopped
+    ports:
+      - "4533:4533"
+    environment:
+      BUTYRKA_SERVER_NAME: "Home Archive"
+      BUTYRKA_DATA_DIR: "/data"
+      BUTYRKA_BIND: "0.0.0.0:4533"
+      RUST_LOG: "info,butyrka=info"
+    volumes:
+      - butyrka_data:/data
+      # Mount your music folders read-only under /music:
+      - ./music:/music:ro
+
+volumes:
+  butyrka_data:

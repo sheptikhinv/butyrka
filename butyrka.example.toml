@@ -1,0 +1,10 @@
+# Example Butyrka server configuration
+
+bind = "0.0.0.0:4533"
+data_dir = "./data"
+server_name = "Home Archive"
+# public_url = "https://music.example.com"
+max_transcodes = 4
+max_scans = 2
+# federation_cache_max_bytes = 0
+# allow_insecure_federation_http = false

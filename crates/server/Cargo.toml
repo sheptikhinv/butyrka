@@ -1,0 +1,42 @@
+[package]
+name = "butyrka-server"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "butyrka"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+butyrka-core = { path = "../core" }
+butyrka-db = { path = "../db" }
+butyrka-media = { path = "../media" }
+butyrka-subsonic = { path = "../subsonic" }
+bytes.workspace = true
+chrono.workspace = true
+clap.workspace = true
+futures.workspace = true
+http.workspace = true
+mime_guess.workspace = true
+rust-embed.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+md-5.workspace = true
+reqwest.workspace = true
+tempfile.workspace = true
