@@ -3,6 +3,15 @@
 This record tracks the automated and protocol-level release checks defined in
 the [release plan](roadmap.md).
 
+## Running checks
+
+```bash
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+bun run --cwd web check && bun run --cwd web build
+python3 -m unittest discover -s workers/metadata -v
+```
+
 ## v0.1 — Standalone server
 
 Covered by `crates/server/tests/v01_standalone.rs`, `crates/media` unit tests
