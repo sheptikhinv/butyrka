@@ -61,6 +61,50 @@ type Filter = { library_id?: string }
 type Search = Filter & { q: string } & Partial<Record<`${'artist'|'album'|'track'}_${'offset'|'limit'}`, number>>
 export type Delivery = { format?: 'mp3' | 'opus'; max_bitrate?: number; time_offset?: number }
 
+export type CachePolicy = 'deny' | 'bounded'
+export type OfferInput = { library_id: string; cache: CachePolicy }
+type Offer = OfferInput & { grant_id: string; name: string }
+type Invitation = {
+  invite_id: string; expires_at: number; offers: Offer[]
+  issuer: { instance_id: string; name: string; base_url: string; public_key: string }
+}
+export type InvitationPreview = Invitation & { fingerprint_sha256: string }
+export type CreatedInvitation = { token: string; invitation: Invitation }
+export type InvitationRow = Omit<Invitation, 'issuer'> & {
+  created_at: string; status: 'pending' | 'consumed' | 'expired' | 'cancelled'
+}
+export type Peer = {
+  connection_id: string; peer_instance_id: string; peer_name: string; base_url: string
+  public_key_b64: string; fingerprint_sha256: string; status: 'active' | 'revoked'
+  last_contact_at: Text; last_latency_ms: Count; last_grant_revision: number; outbound_grant_revision: number
+  last_error: Text; created_at: string; updated_at: string
+}
+type PeerGrant = {
+  grant_id: string; connection_id: string; cache_policy: CachePolicy; status: 'active' | 'revoked'
+  created_at: string; revoked_at: Text
+}
+type Outbound = PeerGrant & { library_id: string }
+export type OutboundGrant = Outbound & { library_name: string }
+export type InboundGrant = PeerGrant & {
+  peer_instance_id: string; remote_library_id: string; local_library_id: string; library_name: string
+  sync_cursor: number; last_synced_at: Text; last_error: Text
+}
+export type PeerDetails = { peer: Peer; outbound_grants: OutboundGrant[]; inbound_grants: InboundGrant[] }
+type Ping = {
+  instance_id: string; connection_id: string; name: string; grant_revision: string
+  libraries: (Offer & { cursor: string })[]
+}
+export type CacheUsage = { used_bytes: number; complete_entries: number; partial_entries: number }
+export type CacheStats = CacheUsage & {
+  max_bytes: number
+  grants: (CacheUsage & { connection_id: string; grant_id: string; local_library_id: string })[]
+}
+export type CacheScope = { connection_id?: string; grant_id?: string }
+export type FederationStatus = {
+  instance_id: string; server_name: string; public_key: string; fingerprint_sha256: string
+  public_url: Text; allow_insecure_http: boolean; cache: CacheStats
+}
+
 export class ApiError extends Error {
   constructor(public status: number, message: string, public code = '') { super(message) }
 }
@@ -96,7 +140,10 @@ async function request<T>(path: string, method = 'GET', body?: unknown, signal?:
   current.throwIfAborted()
   if (!response.ok) {
     const data = await response.json().catch(() => null)
-    if (response.status === 401 && !current.aborted && path !== url('auth/login')) {
+    // The federation API also uses 401 for a peer's missing or invalid signature.
+    const peerSignatureError = path.startsWith(url('federation/')) &&
+      /^(missing|invalid) (issuer|ping) response signature$/.test(data?.error?.message)
+    if (response.status === 401 && !peerSignatureError && !current.aborted && path !== url('auth/login')) {
       window.dispatchEvent(new Event('sessionexpired'))
     }
     throw new ApiError(response.status, data?.error?.message || 'Request failed (' + response.status + ').', data?.error?.code)
@@ -107,7 +154,30 @@ async function request<T>(path: string, method = 'GET', body?: unknown, signal?:
   return data
 }
 
+const peerUrl = (connection: string, suffix = '') => url('federation/peers/' + id(connection) + suffix)
+
 export const api = {
+  getFederationStatus: () => request<FederationStatus>(url('federation/status')),
+  listPeers: () => request<{ peers: PeerDetails[] }>(url('federation/peers')),
+  listInvitations: () => request<{ invitations: InvitationRow[] }>(url('federation/invitations')),
+  createInvitation: (body: { base_url?: string; offers: OfferInput[]; ttl_secs?: number }) =>
+    request<CreatedInvitation>(url('federation/invitations'), 'POST', body),
+  cancelInvitation: (key: string) => request<void>(url('federation/invitations/'+id(key)), 'DELETE'),
+  previewInvitation: (token: string) =>
+    request<InvitationPreview>(url('federation/invitations/preview'), 'POST', { token }),
+  acceptInvitation: (body: { token: string; base_url?: string; reciprocal?: OfferInput[] }) =>
+    request<{ peer: Peer }>(url('federation/invitations/accept'), 'POST', body),
+  pingPeer: (key: string) => request<{ ping: Ping }>(peerUrl(key, '/ping'), 'POST'),
+  syncPeer: (key: string) => request<{ synced_libraries: number }>(peerUrl(key, '/sync'), 'POST'),
+  addOutboundGrant: (key: string, body: OfferInput) =>
+    request<{ grant: Outbound }>(peerUrl(key, '/grants'), 'POST', body),
+  revokeOutboundGrant: (key: string, grant: string) =>
+    request<{ revoked: boolean; peer_notified: boolean }>(peerUrl(key, '/grants/'+id(grant)), 'DELETE'),
+  disconnectPeer: (key: string) =>
+    request<{ disconnected: boolean; peer_notified: boolean }>(peerUrl(key), 'DELETE'),
+  getCacheStats: () => request<CacheStats>(url('federation/cache')),
+  setCacheConfig: (max_bytes: number) => request<CacheStats>(url('federation/cache/config'), 'PUT', { max_bytes }),
+  clearCache: (scope: CacheScope) => request<{ reclaimed_bytes: number }>(url('federation/cache/clear'), 'POST', scope),
   health: () => request<Setup & { status: string; ffmpeg_available: boolean }>(url('health')),
   setupStatus: () => request<Setup>(url('setup/status')),
   setup: (body: Credentials & { server_name?: string; display_name?: string }) => request<Session>(url('setup/admin'), 'POST', body),

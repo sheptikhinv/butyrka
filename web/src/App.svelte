@@ -8,6 +8,7 @@
   import LibrariesView from './views/LibrariesView.svelte'
   import CatalogView from './views/CatalogView.svelte'
   import AccountsView from './views/AccountsView.svelte'
+  import FederationView from './views/FederationView.svelte'
   import AppShell from './components/AppShell.svelte'
   onMount(() => {
     history.scrollRestoration = 'manual'
@@ -35,6 +36,7 @@
       {#if app.path === '/dashboard'}<DashboardView/>
       {:else if app.path === '/libraries'}<LibrariesView/>
       {:else if app.path === '/accounts'}<AccountsView/>
+      {:else if app.path === '/federation'}<FederationView/>
       {:else}<CatalogView/>{/if}
     {/key}
   </AppShell>

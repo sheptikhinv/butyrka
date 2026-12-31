@@ -1,13 +1,14 @@
 import { tick } from 'svelte'
-import type { Results } from './api'
+import type { PeerDetails, Results } from './api'
 import { api, ApiError, message, resetSession, type User, type Setup, type Session, type Job, type Shelf, type Track } from './api'
 
-export const pages = ['dashboard', 'libraries', 'catalog', 'accounts'] as const
-const authorized = (path: string) => /^\/(dashboard|libraries|accounts|catalog(\/(artist|album)\/[\w-]+)?)$/.test(path)
+export const pages = ['dashboard', 'libraries', 'catalog', 'accounts', 'federation'] as const
+const authorized = (path: string) => /^\/(dashboard|libraries|accounts|federation|catalog(\/(artist|album)\/[\w-]+)?)$/.test(path)
 let requested = authorized(location.pathname) ? location.pathname + location.search : '/dashboard'
 export const app = $state({
   server: null as Setup | null, user: null as User | null, loading: true, problem: '', notice: '',
   path: location.pathname, query: location.search, ffmpeg: false,
+  remote: {} as Record<string, { name: string; offline: boolean; synced: string | null }>,
   libraries: [] as Shelf[], jobs: [] as Job[], queued: {} as Record<string, string>,
   jobsOpen: false, selectedJob: '', refreshed: '', stale: '', announcement: '', revision: 0,
   dirty: false, restoring: false
@@ -63,7 +64,7 @@ export function navigate(to: string, replace = false, pop = false) {
     : !app.user || app.user.role !== 'admin' ? '/login'
     : authorized(dest.pathname) || (dest.pathname === '/setup' && app.path === '/setup') ? dest.pathname : '/dashboard'
   const params = new URLSearchParams()
-  for (const key of ['library','job','add','edit']) {
+  for (const key of ['library','job','add','edit','access','tab']) {
     const value = dest.searchParams.get(key)
     if (authorized(path) && value && /^[\w-]+$/.test(value)) params.set(key, value)
   }
@@ -119,8 +120,8 @@ export async function refreshJobs() {
     app.jobs = jobs
     app.stale = ''
     app.refreshed = new Date().toISOString()
-    if (changed) {
-      app.revision++
+    if (changed) app.revision++
+    if (changed || (app.path !== '/federation' && !jobs.some(active) && app.libraries.some(isRemote))) {
       await loadLibraries()
     }
   } catch (error) {
@@ -134,10 +135,39 @@ export function queued(id: string) {
   void refreshJobs()
 }
 let librarySequence = 0
-export async function loadLibraries() {
+export function isRemote(lib: Shelf) {
+  return lib.kind === 'remote' || lib.kind === 'peer' || !!lib.remote_library_id
+}
+export function sourceName(lib: Shelf) {
+  const name = app.remote[lib.id]?.name
+  return isRemote(lib) ? 'Peer · ' + (name ? name + ' / ' : '') + lib.name : lib.name
+}
+export async function loadLibraries(peers?: PeerDetails[]) {
   const seq = ++librarySequence
   const result = await api.libraries()
-  if (seq === librarySequence) app.libraries = result.libraries
+  const libraries = result.libraries.filter(lib => !isRemote(lib) || lib.is_available)
+  const remote: typeof app.remote = {}
+  if (libraries.some(isRemote)) {
+    const connections = peers ?? (await api.listPeers()).peers
+    for (const { peer, inbound_grants } of connections) {
+      if (peer.status !== 'active') continue
+      for (const grant of inbound_grants) {
+        if (grant.status === 'active') remote[grant.local_library_id] = {
+          name: peer.peer_name, offline: !!peer.last_error, synced: grant.last_synced_at
+        }
+      }
+    }
+  }
+  if (seq !== librarySequence) return
+  const playing = player.track?.library_id
+  if (playing && app.remote[playing] && !remote[playing]) closePlayer()
+  if (Object.keys(app.remote).some(id => !remote[id])) {
+    // Drop saved searches containing music the peer no longer shares.
+    for (const position of positions.values()) delete position.results
+    app.revision++
+  }
+  app.remote = remote
+  app.libraries = libraries
 }
 function start() {
   if (app.user?.role !== 'admin') return
@@ -177,7 +207,7 @@ export function expire(manual = false) {
   ++sequence
   ++librarySequence
   clearTimeout(timer)
-  Object.assign(app, { user:null, libraries:[], jobs:[], queued:{}, stale:'', refreshed:'', announcement:'',
+  Object.assign(app, { user:null, libraries:[], remote:{}, jobs:[], queued:{}, stale:'', refreshed:'', announcement:'',
     selectedJob:'', ffmpeg:false, notice:manual ? '' : 'Your session expired. Sign in again.' })
   navigate('/login', true)
 }

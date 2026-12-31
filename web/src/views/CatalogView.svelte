@@ -1,8 +1,8 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte'
+  import { onMount, onDestroy, untrack } from 'svelte'
   import { ChevronRight, Search, X } from 'lucide-svelte'
   import { api, message, type Artist, type Album, type Track, type Results } from '../lib/api'
-  import { app, saved, remember, restore, navigate, loadLibraries } from '../lib/state.svelte'
+  import { app, sourceName, saved, remember, restore, navigate, loadLibraries } from '../lib/state.svelte'
   import { duration } from '../lib/format'
   import LibrarySpine from '../components/LibrarySpine.svelte'
   import CoverArt from '../components/CoverArt.svelte'
@@ -109,6 +109,10 @@
     } else void load()
     if (!app.libraries.length) void loadLibraries().catch(e => error = message(e))
   })
+  const initialRevision = app.revision
+  $effect(() => {
+    if (app.revision !== initialRevision) untrack(() => { void load() })
+  })
   onDestroy(stop)
 </script>
 
@@ -151,7 +155,7 @@
     </div>
     <select aria-label="Filter by library" value={filter} onchange={e => changeFilter(e.currentTarget.value)}>
       <option value="">All libraries</option>
-      {#each app.libraries as lib}<option value={lib.id}>{lib.name}</option>{/each}
+      {#each app.libraries as lib}<option value={lib.id}>{sourceName(lib)}</option>{/each}
     </select>
   </div>
   {#if kind || filter}

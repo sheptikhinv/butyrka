@@ -1,17 +1,19 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
+  import { onMount, tick } from 'svelte'
   import { api, message, type Account, type Grant } from '../lib/api'
-  import { app } from '../lib/state.svelte'
+  import { app, sourceName } from '../lib/state.svelte'
   let accounts = $state<Account[]>([])
   let original = $state<Record<string,string[]>>({})
   let draft = $state<Record<string,string[]>>({})
-  let selected = $state('')
+  const access = new URLSearchParams(app.query).get('access')
+  let heading: HTMLHeadingElement
+  let selected = $state(access ?? '')
   let narrow = $state(false)
   let busy = $state(false)
   let error = $state('')
   let notice = $state('')
   let ready = $state(false)
-  const columns = $derived(app.libraries.filter(lib => !narrow || lib.id === selected))
+  const columns = $derived(app.libraries.filter(lib => (!narrow && !access) || lib.id === selected))
   const changes = $derived(app.libraries.map(lib => {
     const before = original[lib.id] ?? []
     const after = draft[lib.id] ?? []
@@ -45,7 +47,12 @@
     const update = () => { narrow = media.matches }
     update()
     media.addEventListener('change', update)
-    void load()
+    void load().then(async () => {
+      if (!access) return
+      await tick()
+      heading?.focus()
+      heading?.scrollIntoView()
+    })
     return () => media.removeEventListener('change', update)
   })
   function toggle(lib:string, id:string, checked:boolean) {
@@ -84,15 +91,15 @@
 </script>
 
 <section class="stack">
-  <h2>Library access</h2>
+  <h2 tabindex="-1" bind:this={heading}>Library access</h2>
   {#if error}<p class="error" role="alert">{error} {#if !ready}<button onclick={() => load()}>Retry</button>{/if}</p>{/if}
   {#if ready}
-    {#if narrow}
-      <label>Library<select bind:value={selected}>{#each app.libraries as lib}<option value={lib.id}>{lib.name}</option>{/each}</select></label>
+    {#if narrow || access}
+      <label>Library<select bind:value={selected}>{#each app.libraries as lib}<option value={lib.id}>{sourceName(lib)}</option>{/each}</select></label>
     {/if}
     <div class="overflow-auto">
       <table>
-        <thead><tr><th>Account</th>{#each columns as lib}<th class="text-center">{lib.name}</th>{/each}</tr></thead>
+        <thead><tr><th>Account</th>{#each columns as lib}<th class="text-center">{sourceName(lib)}</th>{/each}</tr></thead>
         <tbody>
           {#each accounts as {user} (user.id)}
             <tr>
@@ -103,7 +110,7 @@
                 {const after = $derived(draft[lib.id]?.includes(user.id) ?? false)}
                 <td>
                   <label class="check justify-center">
-                    <input type="checkbox" aria-label={user.username+' · '+lib.name} disabled={admin || busy} checked={admin || after}
+                    <input type="checkbox" aria-label={user.username+' · '+sourceName(lib)} disabled={admin || busy} checked={admin || after}
                       onchange={e => toggle(lib.id,user.id,e.currentTarget.checked)}/>
                     {#if !admin && before !== after}<small class="text-accent">{after ? 'Add' : 'Remove'}</small>{/if}
                   </label>

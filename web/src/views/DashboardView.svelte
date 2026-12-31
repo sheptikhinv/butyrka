@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Plus, ArrowUpRight, HardDrive, ScanLine } from 'lucide-svelte'
-  import { app, active, phase } from '../lib/state.svelte'
+  import { app, active, phase, isRemote } from '../lib/state.svelte'
   import { api, message, type Dashboard, type Shelf } from '../lib/api'
   import { bytes, timestamp } from '../lib/format'
   import LibrarySpine from '../components/LibrarySpine.svelte'
@@ -9,9 +9,9 @@
   let data = $state<Dashboard>()
   let error = $state('')
   function last(lib: Shelf) { return app.jobs.find(j => j.library_id === lib.id) }
-  function failed(lib: Shelf) { return !lib.is_available || last(lib)?.status === 'failed' }
+  function failed(lib: Shelf) { return isRemote(lib) ? app.remote[lib.id]?.offline : !lib.is_available || last(lib)?.status === 'failed' }
   function rank(lib: Shelf) { return failed(lib) ? 0 : app.jobs.some(j => j.library_id === lib.id && active(j)) || lib.id in app.queued ? 1 : 2 }
-  const shelf = $derived([...(data?.libraries ?? [])].sort((a,b) => rank(a) - rank(b) || a.name.localeCompare(b.name)))
+  const shelf = $derived((data?.libraries ?? []).filter(l => !isRemote(l) || l.is_available).sort((a,b) => rank(a) - rank(b) || a.name.localeCompare(b.name)))
   const jobs = $derived(app.jobs.filter(j => active(j) || j.status === 'failed').slice(0,6))
   let attempt = $state(0)
   $effect(() => {
@@ -39,18 +39,24 @@
             {const job = $derived(last(lib))}
             {const complete = $derived(app.jobs.find(j => j.library_id === lib.id && j.status === 'completed'))}
             <article class="item shelf">
-              <LibrarySpine name={lib.name} kind={lib.kind}/>
+              <LibrarySpine id={lib.id} name={lib.name} kind={lib.kind}/>
               <a class="number py-3" href={'/catalog?library='+lib.id}>{lib.album_count} albums</a>
               <a class="number py-3" href={'/catalog?library='+lib.id}>{lib.track_count} tracks</a>
               <div>
-                {#if failed(lib)}<span class="status text-error">{lib.is_available ? 'Scan failed' : 'Mount unavailable'}</span>
-                {:else if rank(lib) === 1}<span class="status text-accent">{job && active(job) ? phase(job) : 'Queued'}</span>
-                {:else}<span class="status text-ok">{lib.last_scanned_at ? 'Indexed' : 'Ready to scan'}</span>{/if}
-                <small class="block">Last scan {timestamp(lib.last_scanned_at)}</small>
-                {#if complete}<small>{complete.tracks_missing} missing · {complete.files_discovered - complete.files_scanned} unreadable</small>{/if}
+                {#if isRemote(lib)}
+                  {#if failed(lib)}<span class="status text-review">Peer offline · Playback unavailable</span>
+                  {:else}<span class="status text-ok">Shared by peer</span>{/if}
+                  <small class="block">Last sync {timestamp(app.remote[lib.id]?.synced ?? lib.last_scanned_at)}</small>
+                {:else}
+                  {#if failed(lib)}<span class="status text-error">{lib.is_available ? 'Scan failed' : 'Mount unavailable'}</span>
+                  {:else if rank(lib) === 1}<span class="status text-accent">{job && active(job) ? phase(job) : 'Queued'}</span>
+                  {:else}<span class="status text-ok">{lib.last_scanned_at ? 'Indexed' : 'Ready to scan'}</span>{/if}
+                  <small class="block">Last scan {timestamp(lib.last_scanned_at)}</small>
+                  {#if complete}<small>{complete.tracks_missing} missing · {complete.files_discovered - complete.files_scanned} unreadable</small>{/if}
+                {/if}
               </div>
-              <a class="button" href={failed(lib) ? '/libraries?edit='+lib.id : '/catalog?library='+lib.id}>
-                {failed(lib) ? 'Check mount' : 'Open catalog'}<ArrowUpRight size={16}/>
+              <a class="button" href={failed(lib) ? (isRemote(lib) ? '/federation' : '/libraries?edit='+lib.id) : '/catalog?library='+lib.id}>
+                {failed(lib) ? (isRemote(lib) ? 'Check peer' : 'Check mount') : 'Open catalog'}<ArrowUpRight size={16}/>
               </a>
             </article>
           {/each}

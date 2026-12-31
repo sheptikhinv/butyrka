@@ -2,7 +2,7 @@
   import { onMount } from 'svelte'
   import { Plus, Pencil, Trash2, ScanLine } from 'lucide-svelte'
   import { api, message, type Shelf } from '../lib/api'
-  import { app, active, confirmLeave, loadLibraries, queued, showJobs, player, closePlayer } from '../lib/state.svelte'
+  import { app, active, isRemote, confirmLeave, loadLibraries, queued, showJobs, player, closePlayer } from '../lib/state.svelte'
   import { timestamp } from '../lib/format'
   import LibrarySpine from '../components/LibrarySpine.svelte'
   import LibraryForm from '../components/LibraryForm.svelte'
@@ -27,7 +27,8 @@
       ready = true
       if (open) {
         const lib = app.libraries.find(l => l.id === params.get('edit'))
-        if (lib || params.has('add')) edit(lib)
+        if (lib && !isRemote(lib)) edit(lib)
+        else if (params.has('add')) edit()
       }
     } catch (e) { error = message(e) }
   }
@@ -86,7 +87,7 @@
 <div class="page">
   <section class="stack">
     <div class="between">
-      <h2>Music folders</h2>
+      <h2>Music libraries</h2>
       <button class="primary" onclick={() => edit()}><Plus size={18}/>Add library</button>
     </div>
     {#if error}<p class="error" role="alert">{error} <button onclick={() => load()}>Retry</button></p>{/if}
@@ -99,31 +100,43 @@
           {const pending = $derived(lib.id in app.queued || scanning.includes(lib.id))}
           <article class="item stack">
             <div class="between">
-              <LibrarySpine name={lib.name} kind={lib.kind}/>
-              <div class="actions">
-                {#if running && job}
-                  <button onclick={() => showJobs(job.id)}>View scan</button>
-                {:else}
-                  <button disabled={pending} onclick={() => scan(lib.id)}><ScanLine size={17}/>{pending ? 'Queued' : lib.last_scanned_at ? 'Rescan' : 'Scan'}</button>
-                {/if}
-                <button class="icon" aria-label={'Edit '+lib.name} onclick={() => edit(lib)} disabled={running || pending}><Pencil size={17}/></button>
-                <button class="icon danger" aria-label={'Delete '+lib.name} onclick={() => edit(lib,true)} disabled={running || pending}><Trash2 size={17}/></button>
-              </div>
+              <LibrarySpine id={lib.id}/>
+              {#if isRemote(lib)}
+                <div class="actions">
+                  <a class="button" href={'/catalog?library='+lib.id}>Open catalog</a>
+                  <a class="button" href="/federation">Manage peer</a>
+                </div>
+              {:else}
+                <div class="actions">
+                  {#if running && job}
+                    <button onclick={() => showJobs(job.id)}>View scan</button>
+                  {:else}
+                    <button disabled={pending} onclick={() => scan(lib.id)}><ScanLine size={17}/>{pending ? 'Queued' : lib.last_scanned_at ? 'Rescan' : 'Scan'}</button>
+                  {/if}
+                  <button class="icon" aria-label={'Edit '+lib.name} onclick={() => edit(lib)} disabled={running || pending}><Pencil size={17}/></button>
+                  <button class="icon danger" aria-label={'Delete '+lib.name} onclick={() => edit(lib,true)} disabled={running || pending}><Trash2 size={17}/></button>
+                </div>
+              {/if}
             </div>
             <div class="ml-3.5">
-              <code>{lib.root_path ?? '—'}</code>
               <p>{lib.album_count} albums · {lib.track_count} tracks</p>
-              <small>Last successful scan {timestamp(lib.last_scanned_at)}</small>
-              {#if !lib.is_available || job?.status === 'failed'}
-                <div class="between mt-2"><span class="status text-error">{lib.is_available ? 'Scan failed' : 'Mount unavailable'}</span>
-                  <button onclick={() => edit(lib)}>Check again</button></div>
+              {#if isRemote(lib)}
+                <small>Last sync {timestamp(app.remote[lib.id]?.synced ?? lib.last_scanned_at)}</small>
+                {#if app.remote[lib.id]?.offline}<p class="status text-review">Peer offline · Playback unavailable</p>{/if}
+              {:else}
+                <code class="block">{lib.root_path ?? '—'}</code>
+                <small>Last successful scan {timestamp(lib.last_scanned_at)}</small>
+                {#if !lib.is_available || job?.status === 'failed'}
+                  <div class="between mt-2"><span class="status text-error">{lib.is_available ? 'Scan failed' : 'Mount unavailable'}</span>
+                    <button onclick={() => edit(lib)}>Check again</button></div>
+                {/if}
+                {#if job}<div class="mt-3 border-t border-border pt-3"><JobDetails {job}/></div>{/if}
               {/if}
-              {#if job}<div class="mt-3 border-t border-border pt-3"><JobDetails {job}/></div>{/if}
             </div>
           </article>
         {:else}<p class="item">Add a read-only server folder to start indexing music.</p>{/each}
       </div>
-      {#if app.libraries.length}<small>Rescans skip unchanged files. You can leave this page while a scan runs.</small>{/if}
+      {#if app.libraries.some(lib => !isRemote(lib))}<small>Rescans skip unchanged files. You can leave this page while a scan runs.</small>{/if}
     {/if}
   </section>
   {#if ready && app.libraries.length}{#key matrixVersion}<AccessMatrix/>{/key}{/if}

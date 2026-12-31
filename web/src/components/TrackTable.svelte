@@ -1,12 +1,14 @@
 <script lang="ts">
   import { Play } from 'lucide-svelte'
   import { api, message, type Track } from '../lib/api'
-  import { preview } from '../lib/state.svelte'
+  import { app, preview } from '../lib/state.svelte'
   import { pad, duration, bytes, bitrate } from '../lib/format'
   import Dialog from './Dialog.svelte'
   import LibrarySpine from './LibrarySpine.svelte'
   import CoverArt from './CoverArt.svelte'
   let { tracks, mixed = false }: { tracks:Track[]; mixed?:boolean } = $props()
+  const available = (track: Track) => track.is_available && !app.remote[track.library_id]?.offline
+  const unavailable = (track: Track) => app.remote[track.library_id]?.offline ? 'Peer offline · Playback unavailable' : 'Unavailable'
   let selected = $state<Track>()
   let error = $state('')
   async function details(track:Track) {
@@ -39,13 +41,13 @@
             <span class="mobile-data data text-muted">{track.codec?.toUpperCase() ?? '—'} · {duration(track.duration_ms/1000)}</span>
             <span class="text-muted">{track.artist_name}{mixed ? ' · ' + track.album_title : ''}</span>
             {#if mixed}<LibrarySpine compact id={track.library_id}/>{/if}
-            {#if !track.is_available}<span class="status text-error">Unavailable</span>{/if}
+            {#if !available(track)}<span class="status text-error">{unavailable(track)}</span>{/if}
           </button>
         </td>
         <td class="data">{track.codec?.toUpperCase() ?? '—'}</td>
         <td class="number">{bitrate(track.bitrate_kbps)}</td>
         <td class="number">{duration(track.duration_ms / 1000)}</td>
-        <td><button class="link" disabled={!track.is_available} aria-label={'Preview '+track.title} onclick={() => preview(track)}><Play size={16}/>Preview</button></td>
+        <td><button class="link" disabled={!available(track)} aria-label={'Preview '+track.title} onclick={() => preview(track)}><Play size={16}/>Preview</button></td>
       </tr>
     {/each}
   </tbody>
@@ -62,7 +64,7 @@
       <LibrarySpine compact id={track.library_id}/>
       {#if error}<p class="error" role="alert">{error} <button onclick={() => details(track)}>Retry</button></p>{/if}
       <dl class="facts">
-        <div><dt>Availability</dt><dd class={["status", { "text-ok": track.is_available, "text-error": !track.is_available }]}>{track.is_available ? 'Available' : 'Unavailable'}</dd></div>
+        <div><dt>Availability</dt><dd class={["status", { "text-ok": available(track), "text-error": !available(track) }]}>{available(track) ? 'Available' : unavailable(track)}</dd></div>
         <div><dt>Album</dt><dd>{#if track.album_id}<a href={'/catalog/album/'+track.album_id}>{track.album_title}</a>{:else}{track.album_title || '—'}{/if}</dd></div>
         <div><dt>Codec</dt><dd class="data">{track.codec?.toUpperCase() ?? '—'}</dd></div>
         <div><dt>Bitrate</dt><dd class="number">{bitrate(track.bitrate_kbps)}</dd></div>
@@ -72,7 +74,7 @@
         <div><dt>File size</dt><dd class="number">{bytes(track.file_size)}</dd></div>
         <div><dt>Source</dt><dd><code>{track.relative_path ?? track.source_kind ?? '—'}</code></dd></div>
       </dl>
-      <button class="primary" disabled={!track.is_available} onclick={() => { preview(track); selected = undefined }}><Play size={16}/>Preview</button>
+      <button class="primary" disabled={!available(track)} onclick={() => { preview(track); selected = undefined }}><Play size={16}/>Preview</button>
     </div>
   </Dialog>
 {/if}

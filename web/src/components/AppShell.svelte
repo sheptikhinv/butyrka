@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { Snippet } from 'svelte'
-  import { AudioLines, LayoutDashboard, Library, Disc3, Users, Menu, CircleUserRound, ChevronDown, ListChecks, LogOut } from 'lucide-svelte'
+  import { AudioLines, LayoutDashboard, Library, Disc3, Users, Network, Menu, CircleUserRound, ChevronDown, ListChecks, LogOut } from 'lucide-svelte'
   import { app, pages, active, phase, showJobs, libraryName, logout, refreshJobs } from '../lib/state.svelte'
   import { message } from '../lib/api'
   import { timestamp } from '../lib/format'
@@ -8,7 +8,7 @@
   import JobsDrawer from './JobsDrawer.svelte'
   import Dialog from './Dialog.svelte'
   let { children }: { children: Snippet } = $props()
-  const icons = [LayoutDashboard, Library, Disc3, Users]
+  const icons = [LayoutDashboard, Library, Disc3, Users, Network]
   const current = $derived(app.path.split('/')[1])
   const jobs = $derived(app.jobs.filter(active).sort((a,b) => Date.parse(a.started_at) - Date.parse(b.started_at)))
   const queued = $derived(Object.keys(app.queued))
