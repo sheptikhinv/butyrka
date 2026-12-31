@@ -1,15 +1,17 @@
+import { getManagedSettings, managedItemStreamUrl, type ImportItem, type ImportStatus } from './managed'
 import { tick } from 'svelte'
 import type { PeerDetails, Results } from './api'
 import { api, ApiError, message, resetSession, type User, type Setup, type Session, type Job, type Shelf, type Track } from './api'
 
-export const pages = ['dashboard', 'libraries', 'catalog', 'accounts', 'federation'] as const
-const authorized = (path: string) => /^\/(dashboard|libraries|accounts|federation|catalog(\/(artist|album)\/[\w-]+)?)$/.test(path)
+export const pages = ['dashboard', 'libraries', 'catalog', 'accounts', 'federation', 'inbox'] as const
+export const canVisit = (page:string) => app.user?.role === 'admin' || (app.user?.role === 'curator' && ['inbox','catalog'].includes(page))
+const authorized = (path: string) => /^\/(dashboard|libraries|accounts|federation|inbox(\/[\w-]+)?|catalog(\/(artist|album)\/[\w-]+)?)$/.test(path)
 let requested = authorized(location.pathname) ? location.pathname + location.search : '/dashboard'
 export const app = $state({
   server: null as Setup | null, user: null as User | null, loading: true, problem: '', notice: '',
   path: location.pathname, query: location.search, ffmpeg: false,
   remote: {} as Record<string, { name: string; offline: boolean; synced: string | null }>,
-  libraries: [] as Shelf[], jobs: [] as Job[], queued: {} as Record<string, string>,
+  curatable: [] as string[], libraries: [] as Shelf[], jobs: [] as Job[], queued: {} as Record<string, string>,
   jobsOpen: false, selectedJob: '', refreshed: '', stale: '', announcement: '', revision: 0,
   dirty: false, restoring: false
 })
@@ -32,7 +34,7 @@ export function focusHeading() {
 export function confirmLeave() {
   return !app.dirty || confirm('Discard unsaved changes?')
 }
-const positions = new Map<string, { y: number; focus?: string; search?: string; results?: Results; more?: Record<keyof Results, boolean> }>()
+const positions = new Map<string, { y: number; inbox?: { library:string; status:ImportStatus | '' }; focus?: string; search?: string; results?: Results; more?: Record<keyof Results, boolean> }>()
 let nextEntry = 0
 let entry = String(++nextEntry)
 export function saved() { return positions.get(entry) }
@@ -61,7 +63,8 @@ export function navigate(to: string, replace = false, pop = false) {
   if (!replace) remember({ y:scrollY, focus: document.activeElement?.id })
   const dest = new URL(to, location.origin)
   const path = app.server?.needs_setup ? '/setup'
-    : !app.user || app.user.role !== 'admin' ? '/login'
+    : !app.user || app.user.role === 'listener' ? '/login'
+    : app.user.role === 'curator' && (!authorized(dest.pathname) || !canVisit(dest.pathname.split('/')[1])) ? '/inbox'
     : authorized(dest.pathname) || (dest.pathname === '/setup' && app.path === '/setup') ? dest.pathname : '/dashboard'
   const params = new URLSearchParams()
   for (const key of ['library','job','add','edit','access','tab']) {
@@ -79,7 +82,7 @@ export function navigate(to: string, replace = false, pop = false) {
   void tick().then(() => {
     focusHeading()
     if (!pop) scrollTo(0, 0)
-    else if (!path.startsWith('/catalog')) void restore()
+    else if (!path.startsWith('/catalog') && path !== '/inbox') void restore()
   })
 }
 export function follow(event: MouseEvent) {
@@ -101,10 +104,18 @@ export function back() {
 let timer: ReturnType<typeof setTimeout>
 let sequence = 0
 export async function refreshJobs() {
-  if (app.user?.role !== 'admin') return
+  if (!app.user || app.user.role === 'listener') return
   const seq = ++sequence
   clearTimeout(timer)
   try {
+    if (app.user.role === 'curator') {
+      await loadLibraries()
+      if (seq === sequence) {
+        app.refreshed = new Date().toISOString()
+        app.stale = ''
+      }
+      return
+    }
     const { jobs } = await api.jobs({ limit: 100 })
     if (seq !== sequence) return
     const changes = jobs.filter(j => {
@@ -140,6 +151,7 @@ export function isRemote(lib: Shelf) {
 }
 export function sourceName(lib: Shelf) {
   const name = app.remote[lib.id]?.name
+  if (lib.kind === 'managed') return 'Managed · ' + lib.name
   return isRemote(lib) ? 'Peer · ' + (name ? name + ' / ' : '') + lib.name : lib.name
 }
 export async function loadLibraries(peers?: PeerDetails[]) {
@@ -147,7 +159,17 @@ export async function loadLibraries(peers?: PeerDetails[]) {
   const result = await api.libraries()
   const libraries = result.libraries.filter(lib => !isRemote(lib) || lib.is_available)
   const remote: typeof app.remote = {}
-  if (libraries.some(isRemote)) {
+  // The settings endpoint enforces the curate grant, unlike read-only catalog access.
+  const curator = app.user?.role === 'curator'
+  const managed = libraries.filter(l => l.kind === 'managed')
+  const curatable = await Promise.all(managed.map(async lib => {
+    if (curator) {
+      try { await getManagedSettings(lib.id) }
+      catch (e) { if (e instanceof ApiError && e.status === 403) return null; throw e }
+    }
+    return lib.id
+  }))
+  if (!curator && libraries.some(isRemote)) {
     const connections = peers ?? (await api.listPeers()).peers
     for (const { peer, inbound_grants } of connections) {
       if (peer.status !== 'active') continue
@@ -160,6 +182,8 @@ export async function loadLibraries(peers?: PeerDetails[]) {
   }
   if (seq !== librarySequence) return
   const playing = player.track?.library_id
+  if (curator && playing && (!libraries.some(l => l.id === playing) ||
+    (player.track?.incoming && !curatable.includes(playing)))) closePlayer()
   if (playing && app.remote[playing] && !remote[playing]) closePlayer()
   if (Object.keys(app.remote).some(id => !remote[id])) {
     // Drop saved searches containing music the peer no longer shares.
@@ -167,11 +191,13 @@ export async function loadLibraries(peers?: PeerDetails[]) {
     app.revision++
   }
   app.remote = remote
+  app.curatable = curatable.filter(id => id !== null)
   app.libraries = libraries
 }
 function start() {
-  if (app.user?.role !== 'admin') return
+  if (!app.user || app.user.role === 'listener') return
   void refreshJobs()
+  if (app.user.role === 'curator') return
   void api.health().then(data => { app.ffmpeg = data.ffmpeg_available }).catch(() => {})
   void loadLibraries().catch(error => { if (app.user) app.stale = message(error) })
 }
@@ -180,7 +206,7 @@ export function authenticated(result: Session, setup = false) {
   app.user = result.user
   app.server = { ...app.server!, server_name: result.server_name, needs_setup: false }
   app.notice = ''
-  if (!setup) navigate(requested, true)
+  if (!setup) navigate(result.user.role === 'curator' ? '/inbox' : requested, true)
   start()
 }
 export async function boot() {
@@ -207,7 +233,7 @@ export function expire(manual = false) {
   ++sequence
   ++librarySequence
   clearTimeout(timer)
-  Object.assign(app, { user:null, libraries:[], remote:{}, jobs:[], queued:{}, stale:'', refreshed:'', announcement:'',
+  Object.assign(app, { user:null, curatable:[], libraries:[], remote:{}, jobs:[], queued:{}, stale:'', refreshed:'', announcement:'',
     selectedJob:'', ffmpeg:false, notice:manual ? '' : 'Your session expired. Sign in again.' })
   navigate('/login', true)
 }
@@ -217,8 +243,13 @@ export async function logout() {
   expire(true)
 }
 
+type PreviewTrack = Pick<Track,'id'|'library_id'|'title'|'artist_name'|'cover_art_id'|'duration_ms'|'codec'|'bitrate_kbps'> & { incoming?:boolean }
+export function previewItem(item:ImportItem, library_id:string) {
+  const { title, artist, duration_ms, codec, bitrate_kbps } = item.original_meta
+  preview({ id:item.id, library_id, title, artist_name:artist, duration_ms, codec, bitrate_kbps, cover_art_id:null, incoming:true })
+}
 export const player = $state({
-  audio: undefined as HTMLAudioElement | undefined, track: null as Track | null, playing:false, time:0,
+  audio: undefined as HTMLAudioElement | undefined, track: null as PreviewTrack | null, playing:false, time:0,
   duration:0, volume:0.8, format:'original' as 'original'|'mp3'|'opus', bitrate:192, error:'', expanded:false
 })
 export function closePlayer() {
@@ -230,7 +261,7 @@ export function closePlayer() {
   audio?.removeAttribute('src')
   audio?.load()
 }
-export function preview(track: Track) {
+export function preview(track: PreviewTrack) {
   const audio = player.audio
   if (!audio) return
   audio.pause()
@@ -239,7 +270,8 @@ export function preview(track: Track) {
   player.time = 0
   player.duration = track.duration_ms / 1000
   audio.volume = player.volume
-  audio.src = api.stream(track.id, player.format === 'original' ? {} : { format: player.format, max_bitrate: player.bitrate })
+  if (track.incoming) player.format = 'original'
+  audio.src = track.incoming ? managedItemStreamUrl(track.id) : api.stream(track.id, player.format === 'original' ? {} : { format: player.format, max_bitrate: player.bitrate })
   audio.load()
   play()
 }
@@ -254,7 +286,7 @@ export function play() {
 export function playbackError() {
   if (!player.track || player.error) return
   player.error = player.format === 'original'
-    ? 'Cannot play this file.' + (app.ffmpeg ? ' Try MP3 or Opus.' : ' Check browser support and file availability.')
+    ? 'Cannot play this file.' + (app.ffmpeg && !player.track.incoming ? ' Try MP3 or Opus.' : ' Check browser support and file availability.')
     : 'Transcoding failed. The encoder may be busy. Try again.'
   player.expanded = true
   void api.me().catch(() => {})

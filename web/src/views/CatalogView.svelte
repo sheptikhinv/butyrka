@@ -29,6 +29,12 @@
   let retryGroup = $state<Group>()
   const discs = $derived([...new Set(tracks.map(t => t.disc_number ?? 1))].sort((a,b) => a-b))
   const empty = $derived(!results.artists.length && !results.albums.length && !results.tracks.length)
+  function updated(track:Track) {
+    const replace = (old:Track) => old.id === track.id ? track : old
+    tracks = tracks.map(replace)
+    results.tracks = results.tracks.map(replace)
+    if (search.trim()) remember({ results })
+  }
   function stop() {
     clearTimeout(timer)
     request?.abort()
@@ -175,7 +181,7 @@
             <h2 class="capitalize">{group}</h2>
             {#if group === 'artists'}{@render artists(results.artists)}
             {:else if group === 'albums'}{@render albums(results.albums)}
-            {:else}<TrackTable tracks={results.tracks} mixed/>{/if}
+            {:else}<TrackTable {updated} tracks={results.tracks} mixed/>{/if}
             {#if more[group]}<button class="justify-self-start" disabled={!!paging} onclick={() => load(group)}>{paging === group ? 'Loading…' : 'Show more '+group}</button>{/if}
           </section>
         {/if}
@@ -194,7 +200,7 @@
       {#each discs as disc}
         <section>
           {#if discs.length > 1}<h2>Disc {disc}</h2>{/if}
-          <TrackTable tracks={tracks.filter(t => (t.disc_number ?? 1) === disc)}/>
+          <TrackTable {updated} tracks={tracks.filter(t => (t.disc_number ?? 1) === disc)}/>
         </section>
       {:else}<p>No tracks in this album.</p>{/each}
     {:else if kind === 'artist' && artist}
@@ -208,7 +214,7 @@
         <h2>Artists</h2>
         {#if results.artists.length}{@render artists(results.artists)}
         {:else if filter}<p>No artists in this library.</p><button onclick={clear}>Clear filters</button>
-        {:else}<p>Your artist index will appear after a scan. <a href="/libraries">Manage libraries</a></p>{/if}
+        {:else}<p>Your artist index will appear after a scan. {#if app.user?.role === 'admin'}<a href="/libraries">Manage libraries</a>{:else}<a href="/inbox">Open inbox</a>{/if}</p>{/if}
       </section>
     {/if}
   {/if}

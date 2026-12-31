@@ -76,7 +76,9 @@
           throw new Error('This account changed on the server. Review the current account before saving.')
         }
       }
-      const settings = { display_name:display.trim(), role, library_ids:role === 'admin' ? [] : selected }
+      // PATCH with library_ids resets per-library permissions. Preserve existing curator grants.
+      const library_ids = role === 'admin' ? [] : role === 'curator' && target ? undefined : selected
+      const settings = { display_name:display.trim(), role, library_ids }
       if (target) {
         if (mode === 'delete') await api.deleteUser(target.user.id)
         else {
@@ -89,7 +91,7 @@
         }
       } else {
         const result = await api.createUser({ ...settings, username:username.trim(), password })
-        if (settings.library_ids.some(id => !ids(result).includes(id))) {
+        if (settings.library_ids?.some(id => !ids(result).includes(id))) {
           open(result)
           throw new Error('Account created. Some libraries could not be assigned. Review access and save again.')
         }
@@ -144,8 +146,8 @@
         <label>Username<input name="username" required disabled={!!target} maxlength="64" autocomplete="username" aria-describedby="account-error" bind:value={username}/></label>
         <label>Display name (optional)<input autocomplete="off" bind:value={display}/></label>
         <Password optional={!!target} error="account-error"/>
-        <label>Role<select bind:value={role} disabled={last}>
-          <option value="listener">Listener</option><option value="admin">Administrator</option>
+        <label>Role<select bind:value={role} disabled={last} onchange={() => selected = target ? ids(target) : []}>
+          <option value="listener">Listener</option><option value="curator">Curator</option><option value="admin">Administrator</option>
         </select></label>
         {#if target}
           <div>
@@ -154,10 +156,13 @@
           </div>
         {/if}
         {#if role === 'admin'}<p>Administrators have access to every library.</p>
+        {:else if role === 'curator' && target}
+          <p>Library access stays unchanged. Assign Curate and Delete originals separately in Libraries.</p>
         {:else}
           <fieldset>
-            <legend>Library access</legend>
-            {#each app.libraries as lib (lib.id)}
+            <legend>{role === 'curator' ? 'Curate managed libraries' : 'Library access'}</legend>
+            {#if role === 'curator'}<small>Delete originals stays off. Change individual permissions in Libraries.</small>{/if}
+            {#each app.libraries.filter(lib => role !== 'curator' || lib.kind === 'managed') as lib (lib.id)}
               <label class="check"><input type="checkbox" value={lib.id} bind:group={selected}/>{lib.name}</label>
             {:else}<p>No libraries yet.</p>{/each}
           </fieldset>

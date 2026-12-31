@@ -45,7 +45,7 @@
     dialog = remove ? 'delete' : 'edit'
   }
   function needsRescan(lib: Shelf) {
-    return !lib.is_available || app.jobs.find(j => j.library_id === lib.id)?.status === 'failed'
+    return lib.kind !== 'managed' && (!lib.is_available || app.jobs.find(j => j.library_id === lib.id)?.status === 'failed')
   }
   let matrixVersion = $state(0)
   function close() {
@@ -108,7 +108,9 @@
                 </div>
               {:else}
                 <div class="actions">
-                  {#if running && job}
+                  {#if lib.kind === 'managed'}
+                    <a class="button" href={'/inbox?library='+lib.id}>Open inbox</a>
+                  {:else if running && job}
                     <button onclick={() => showJobs(job.id)}>View scan</button>
                   {:else}
                     <button disabled={pending} onclick={() => scan(lib.id)}><ScanLine size={17}/>{pending ? 'Queued' : lib.last_scanned_at ? 'Rescan' : 'Scan'}</button>
@@ -125,7 +127,7 @@
                 {#if app.remote[lib.id]?.offline}<p class="status text-review">Peer offline · Playback unavailable</p>{/if}
               {:else}
                 <code class="block">{lib.root_path ?? '—'}</code>
-                <small>Last successful scan {timestamp(lib.last_scanned_at)}</small>
+                {#if lib.kind !== 'managed'}<small>Last successful scan {timestamp(lib.last_scanned_at)}</small>{/if}
                 {#if !lib.is_available || job?.status === 'failed'}
                   <div class="between mt-2"><span class="status text-error">{lib.is_available ? 'Scan failed' : 'Mount unavailable'}</span>
                     <button onclick={() => edit(lib)}>Check again</button></div>
@@ -134,9 +136,9 @@
               {/if}
             </div>
           </article>
-        {:else}<p class="item">Add a read-only server folder to start indexing music.</p>{/each}
+        {:else}<p class="item">Add an external folder or a managed library to get started.</p>{/each}
       </div>
-      {#if app.libraries.some(lib => !isRemote(lib))}<small>Rescans skip unchanged files. You can leave this page while a scan runs.</small>{/if}
+      {#if app.libraries.some(lib => lib.kind === 'external')}<small>Rescans skip unchanged files. You can leave this page while a scan runs.</small>{/if}
     {/if}
   </section>
   {#if ready && app.libraries.length}{#key matrixVersion}<AccessMatrix/>{/key}{/if}

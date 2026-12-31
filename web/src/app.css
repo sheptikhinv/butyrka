@@ -98,7 +98,7 @@
 }
 @utility numerals { font-variant-numeric: tabular-nums lining-nums }
 @layer base {
-  html { background:var(--surface-base); color:var(--ink); font:var(--type-body); scroll-padding:16px 0 calc(var(--dock, 60px) + 16px) }
+  html { background:var(--surface-base); color:var(--ink); font:var(--type-body); scroll-padding:16px 0 calc(var(--dock, 60px) + var(--decisions, 0px) + 16px) }
   body { margin:0; overflow-wrap:anywhere; accent-color:var(--accent) }
   h1 { font:var(--type-title) }
   h2 { font:var(--type-section) }

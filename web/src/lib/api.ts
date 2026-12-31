@@ -110,7 +110,7 @@ export class ApiError extends Error {
 }
 export const message = (error: unknown) => error instanceof Error ? error.message : 'Something went wrong. Try again.'
 const id = encodeURIComponent
-function url(path: string, query: Record<string, string | number | boolean | undefined> = {}) {
+export function url(path: string, query: Record<string, string | number | boolean | undefined> = {}) {
   const params = new URLSearchParams()
   for (const [k,v] of Object.entries(query)) if (v !== undefined && v !== '') params.set(k, String(v))
   return '/api/v1/' + path + (params.size ? '?' + params : '')
@@ -124,7 +124,7 @@ export function resetSession(bearer = '') {
   session = new AbortController()
   token = bearer
 }
-async function request<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
+export async function request<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
   const current = session.signal
   const headers = new Headers()
   if (token) headers.set('Authorization', 'Bearer ' + token)
@@ -188,7 +188,7 @@ export const api = {
   jobs: (query: Filter & { limit?: number } = {}) => request<{ jobs: Job[] }>(url('jobs', query)),
   libraries: () => request<{ libraries: Shelf[] }>(url('libraries')),
   checkPath: (path: string) => request<Mount>(url('libraries/check-path'), 'POST', { path }),
-  createLibrary: (body: LibraryInput & { kind?: 'external'; scan_now?: boolean }) =>
+  createLibrary: (body: LibraryInput & { kind?: 'external' | 'managed'; scan_now?: boolean }) =>
     request<{ library: Library }>(url('libraries'), 'POST', body),
   updateLibrary: (key: string, body: Partial<LibraryInput>) => request<{ library: Library }>(url('libraries/'+id(key)), 'PATCH', body),
   deleteLibrary: (key: string) => request<void>(url('libraries/'+id(key)), 'DELETE'),
@@ -218,4 +218,28 @@ export const api = {
   playlist: (key: string) => request<PlaylistDetail>(url('playlists/'+id(key))),
   deletePlaylist: (key: string) => request<void>(url('playlists/'+id(key)), 'DELETE'),
   history: () => request<{ plays: Play[] }>(url('history'))
+}
+
+// XHR exposes upload progress while sharing the JSON client's session lifecycle.
+export function upload<T>(path:string, data:FormData, progress:(fraction:number) => void, signal:AbortSignal) {
+  return new Promise<T>((resolve, reject) => {
+    const current = AbortSignal.any([session.signal, signal])
+    current.throwIfAborted()
+    const xhr = new XMLHttpRequest()
+    const abort = () => xhr.abort()
+    xhr.open('POST', path)
+    if (token) xhr.setRequestHeader('Authorization', 'Bearer ' + token)
+    xhr.responseType = 'json'
+    xhr.upload.onprogress = e => { if (e.lengthComputable) progress(e.loaded / e.total) }
+    xhr.onload = () => {
+      if (xhr.status === 401) window.dispatchEvent(new Event('sessionexpired'))
+      if (xhr.status >= 200 && xhr.status < 300 && xhr.response) resolve(xhr.response)
+      else reject(new ApiError(xhr.status, xhr.response?.error?.message || 'Upload failed (' + xhr.status + ').'))
+    }
+    xhr.onerror = () => reject(new ApiError(0, 'Connection lost. Check the queue before retrying.'))
+    xhr.onabort = () => reject(current.reason)
+    xhr.onloadend = () => current.removeEventListener('abort', abort)
+    current.addEventListener('abort', abort)
+    xhr.send(data)
+  })
 }

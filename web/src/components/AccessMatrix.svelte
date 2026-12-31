@@ -2,9 +2,16 @@
   import { onMount, tick } from 'svelte'
   import { api, message, type Account, type Grant } from '../lib/api'
   import { app, sourceName } from '../lib/state.svelte'
+  import LibrarySpine from './LibrarySpine.svelte'
+  type Rights = Pick<Grant,'can_curate'|'can_delete_originals'>
+  type Matrix = Record<string, Record<string, Rights>>
+  const grantsByUser = (grants:Grant[]) => Object.fromEntries(grants.map(g => [g.user_id, {
+    can_curate:g.can_curate, can_delete_originals:g.can_delete_originals
+  }]))
+  const same = (a?:Rights,b?:Rights) => a?.can_curate === b?.can_curate && a?.can_delete_originals === b?.can_delete_originals
   let accounts = $state<Account[]>([])
-  let original = $state<Record<string,string[]>>({})
-  let draft = $state<Record<string,string[]>>({})
+  let original = $state<Matrix>({})
+  let draft = $state<Matrix>({})
   const access = new URLSearchParams(app.query).get('access')
   let heading: HTMLHeadingElement
   let selected = $state(access ?? '')
@@ -14,28 +21,24 @@
   let notice = $state('')
   let ready = $state(false)
   const columns = $derived(app.libraries.filter(lib => (!narrow && !access) || lib.id === selected))
-  const changes = $derived(app.libraries.map(lib => {
-    const before = original[lib.id] ?? []
-    const after = draft[lib.id] ?? []
-    return { lib, add:after.filter(id => !before.includes(id)), remove:before.filter(id => !after.includes(id)) }
-  }).filter(c => c.add.length || c.remove.length))
-  const sum = (field:'add'|'remove') => changes.reduce((total,c) => total + c[field].length,0)
+  const changes = $derived(app.libraries.filter(lib => accounts.some(({user}) =>
+    !same(original[lib.id]?.[user.id], draft[lib.id]?.[user.id]))))
   async function load(keep = false) {
-    const pending = new Set(changes.map(change => change.lib.id))
+    const pending = new Set(changes.map(change => change.id))
     error = ''
     try {
       const result = await api.users()
       accounts = result.users
-      const next: Record<string,string[]> = {}
+      const next: Matrix = {}
       for (const lib of app.libraries) {
-        next[lib.id] = accounts.filter(a => a.grants.some(g => g.library_id === lib.id)).map(a => a.user.id)
+        next[lib.id] = grantsByUser(accounts.flatMap(a => a.grants.filter(g => g.library_id === lib.id)))
       }
       original = next
       if (!keep) draft = structuredClone(next)
       else {
         const valid = new Set(accounts.map(a => a.user.id))
         for (const [id, users] of Object.entries(next)) {
-          draft[id] = pending.has(id) ? draft[id].filter(user => valid.has(user)) : users
+          draft[id] = pending.has(id) ? Object.fromEntries(Object.entries(draft[id]).filter(([user]) => valid.has(user))) : users
         }
       }
       if (!app.libraries.some(l => l.id === selected)) selected = app.libraries[0]?.id ?? ''
@@ -55,9 +58,16 @@
     })
     return () => media.removeEventListener('change', update)
   })
-  function toggle(lib:string, id:string, checked:boolean) {
-    const ids = draft[lib] ?? []
-    draft[lib] = checked ? [...ids,id] : ids.filter(user => user !== id)
+  function toggle(lib:string, id:string, input:HTMLInputElement, permission?:keyof Rights) {
+    const rights = draft[lib]
+    if (permission === 'can_delete_originals' && input.checked &&
+      !confirm('Allow this curator to permanently delete original files from this inbox?')) {
+      input.checked = false
+      return
+    }
+    if (permission) rights[id][permission] = input.checked
+    else if (input.checked) rights[id] = { can_curate:false, can_delete_originals:false }
+    else delete rights[id]
     notice = ''
     app.dirty = !!changes.length
   }
@@ -66,23 +76,19 @@
     busy = true
     error = notice = ''
     try {
-      const current = new Map<string, Grant[]>()
-      for (const {lib} of changes) {
+      const pending = changes
+      for (const lib of pending) {
         const { grants } = await api.access(lib.id)
-        const ids = original[lib.id] ?? []
-        if (grants.length !== ids.length || grants.some(g => !ids.includes(g.user_id))) {
+        const before = original[lib.id]
+        if (grants.length !== Object.keys(before).length || grants.some(g => !same(before[g.user_id],g))) {
           await load(true)
           error = 'Access changed on the server. Review your selections against the current grants before saving.'
           return
         }
-        current.set(lib.id,grants)
       }
-      for (const [id, grants] of current) {
-        const result = await api.saveAccess(id, draft[id].map(user_id => {
-          const grant = grants.find(g => g.user_id === user_id)
-          return { user_id, can_curate:grant?.can_curate ?? false, can_delete_originals:grant?.can_delete_originals ?? false }
-        }))
-        original[id] = result.grants.map(g => g.user_id)
+      for (const {id} of pending) {
+        const result = await api.saveAccess(id, Object.entries(draft[id]).map(([user_id, rights]) => ({ user_id, ...rights })))
+        original[id] = grantsByUser(result.grants)
       }
       notice = 'Access saved.'
     } catch (e) { error = message(e) }
@@ -99,21 +105,34 @@
     {/if}
     <div class="overflow-auto">
       <table>
-        <thead><tr><th>Account</th>{#each columns as lib}<th class="text-center">{sourceName(lib)}</th>{/each}</tr></thead>
+        <thead><tr><th>Account</th>{#each columns as lib}<th><LibrarySpine id={lib.id} compact/></th>{/each}</tr></thead>
         <tbody>
           {#each accounts as {user} (user.id)}
             <tr>
               <th scope="row">{user.username}{#if user.role === 'admin'}<small class="block">Admin · inherited</small>{/if}</th>
               {#each columns as lib (lib.id)}
                 {const admin = $derived(user.role === 'admin')}
-                {const before = $derived(original[lib.id]?.includes(user.id) ?? false)}
-                {const after = $derived(draft[lib.id]?.includes(user.id) ?? false)}
+                {const before = $derived(original[lib.id]?.[user.id])}
+                {const after = $derived(draft[lib.id]?.[user.id])}
                 <td>
+                  {const managed = $derived(lib.kind === 'managed' && user.role === 'curator')}
                   <label class="check justify-center">
-                    <input type="checkbox" aria-label={user.username+' · '+sourceName(lib)} disabled={admin || busy} checked={admin || after}
-                      onchange={e => toggle(lib.id,user.id,e.currentTarget.checked)}/>
-                    {#if !admin && before !== after}<small class="text-accent">{after ? 'Add' : 'Remove'}</small>{/if}
+                    <input type="checkbox" aria-label={user.username+' · '+sourceName(lib)} disabled={admin || busy} checked={admin || !!after}
+                      onchange={e => toggle(lib.id,user.id,e.currentTarget)}/>
+                    {#if managed}Listen{/if}
+                    {#if !admin && !same(before,after)}<small class="text-accent">{!after ? 'Remove' : !before ? 'Add' : 'Changed'}</small>{/if}
                   </label>
+                  {#if managed}
+                    {#each ['can_curate','can_delete_originals'] as permission}
+                      {const key = $derived(permission as keyof Rights)}
+                      {const label = $derived(key === 'can_curate' ? 'Curate' : 'Delete originals')}
+                      <label class="check justify-center">
+                        <input type="checkbox" aria-label={user.username+' · '+lib.name+' · '+label}
+                          disabled={busy || !after} checked={after?.[key] ?? false}
+                          onchange={e => toggle(lib.id,user.id,e.currentTarget,key)}/>{label}
+                      </label>
+                    {/each}
+                  {/if}
                 </td>
               {/each}
             </tr>
@@ -122,7 +141,7 @@
       </table>
     </div>
     <div class="between">
-      <p role="status">{notice || (sum('add') + ' additions · ' + sum('remove') + ' removals')}</p>
+      <p role="status">{notice || (changes.length + ' libraries changed')}</p>
       <div class="actions">
         {#if changes.length}<button disabled={busy} onclick={() => { draft = $state.snapshot(original); app.dirty = false; error = '' }}>Discard</button>{/if}
         <button class="primary" disabled={!changes.length || busy} onclick={save}>{busy ? 'Saving…' : 'Save access'}</button>

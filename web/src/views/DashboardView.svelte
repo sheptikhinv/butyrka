@@ -47,6 +47,8 @@
                   {#if failed(lib)}<span class="status text-review">Peer offline · Playback unavailable</span>
                   {:else}<span class="status text-ok">Shared by peer</span>{/if}
                   <small class="block">Last sync {timestamp(app.remote[lib.id]?.synced ?? lib.last_scanned_at)}</small>
+                {:else if lib.kind === 'managed' && !failed(lib)}
+                  <a class="button" href={'/inbox?library='+lib.id}>Open inbox</a>
                 {:else}
                   {#if failed(lib)}<span class="status text-error">{lib.is_available ? 'Scan failed' : 'Mount unavailable'}</span>
                   {:else if rank(lib) === 1}<span class="status text-accent">{job && active(job) ? phase(job) : 'Queued'}</span>

@@ -21,7 +21,7 @@
       <div class="min-w-0 flex-1">
         <strong class="block truncate">{track.title}</strong>
         <div class="truncate text-sm text-muted">{track.artist_name}</div>
-        <div class="source"><LibrarySpine id={track.library_id} compact/></div>
+        <div class="source"><LibrarySpine kind={track.incoming ? 'managed' : undefined} id={track.library_id} compact/></div>
       </div>
       <button class="icon expand" aria-expanded={player.expanded} aria-label="Toggle player controls" onclick={() => player.expanded = !player.expanded}>
         {#if player.expanded}<ChevronDown/>{:else}<ChevronUp/>{/if}
@@ -41,9 +41,9 @@
       <div class="row flex-wrap">
         <label class="row"><Volume2 size={18}/><input aria-label="Volume" class="w-20" type="range" min="0" max="1" step=".05"
           value={player.volume} oninput={e => { player.volume = e.currentTarget.valueAsNumber; if (player.audio) player.audio.volume = player.volume }}/></label>
-        <select aria-label="Delivery format" value={player.format} onchange={e => { player.format = e.currentTarget.value as typeof player.format; restart() }}>
+        <select aria-label="Delivery format" disabled={track.incoming} value={player.format} onchange={e => { player.format = e.currentTarget.value as typeof player.format; restart() }}>
           <option value="original">Original</option>
-          {#if app.ffmpeg}<option value="mp3">MP3</option><option value="opus">Opus</option>{/if}
+          {#if app.ffmpeg && !track.incoming}<option value="mp3">MP3</option><option value="opus">Opus</option>{/if}
         </select>
         {#if player.format !== 'original'}
           <select aria-label="Bitrate" value={player.bitrate} onchange={e => { player.bitrate = Number(e.currentTarget.value); restart() }}>

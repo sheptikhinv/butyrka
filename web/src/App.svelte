@@ -9,6 +9,8 @@
   import CatalogView from './views/CatalogView.svelte'
   import AccountsView from './views/AccountsView.svelte'
   import FederationView from './views/FederationView.svelte'
+  import InboxView from './views/InboxView.svelte'
+  import ImportReviewView from './views/ImportReviewView.svelte'
   import AppShell from './components/AppShell.svelte'
   onMount(() => {
     history.scrollRestoration = 'manual'
@@ -21,7 +23,7 @@
 
 <svelte:window onclick={follow} onpopstate={back} onfocus={refreshJobs}
   onbeforeunload={e => { if (app.dirty) e.preventDefault() }}/>
-{#if app.loading || app.problem || app.path === '/setup' || app.user?.role !== 'admin'}
+{#if app.loading || app.problem || app.path === '/setup' || !app.user || app.user.role === 'listener'}
   <main class="auth">
     <div class="brand"><AudioLines size={32}/>Butyrka</div>
     {#if app.loading}<p role="status">Connecting to server…</p>
@@ -33,7 +35,9 @@
 {:else}
   <AppShell>
     {#key app.path + app.query}
-      {#if app.path === '/dashboard'}<DashboardView/>
+      {#if app.path === '/inbox'}<InboxView/>
+      {:else if app.path.startsWith('/inbox/')}<ImportReviewView id={app.path.split('/')[2]}/>
+      {:else if app.path === '/dashboard'}<DashboardView/>
       {:else if app.path === '/libraries'}<LibrariesView/>
       {:else if app.path === '/accounts'}<AccountsView/>
       {:else if app.path === '/federation'}<FederationView/>

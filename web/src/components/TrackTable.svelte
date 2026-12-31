@@ -1,18 +1,59 @@
 <script lang="ts">
   import { Play } from 'lucide-svelte'
   import { api, message, type Track } from '../lib/api'
-  import { app, preview } from '../lib/state.svelte'
+  import { overrideTrackMetadata, type TrackOverride } from '../lib/managed'
+  import { app, preview, confirmLeave, player } from '../lib/state.svelte'
   import { pad, duration, bytes, bitrate } from '../lib/format'
   import Dialog from './Dialog.svelte'
   import LibrarySpine from './LibrarySpine.svelte'
   import CoverArt from './CoverArt.svelte'
-  let { tracks, mixed = false }: { tracks:Track[]; mixed?:boolean } = $props()
+  let { tracks, mixed = false, updated }: { tracks:Track[]; mixed?:boolean; updated:(track:Track) => void } = $props()
   const available = (track: Track) => track.is_available && !app.remote[track.library_id]?.offline
   const unavailable = (track: Track) => app.remote[track.library_id]?.offline ? 'Peer offline · Playback unavailable' : 'Unavailable'
   let selected = $state<Track>()
+  let editing = $state(false)
+  let saving = $state(false)
+  let problem = $state('')
+  let saved = $state(false)
+  const fields = { title:'Title', artist_name:'Artist', album_title:'Album', genre:'Genre',
+    disc_number:'Disc', track_number:'Track', year:'Year' }
+  const keys = Object.keys(fields) as (keyof TrackOverride)[]
+  function cancel() {
+    if (!confirmLeave()) return
+    app.dirty = editing = false
+    problem = ''
+  }
+  function close() {
+    cancel()
+    if (!editing) selected = undefined
+  }
+  async function save(event:SubmitEvent & {currentTarget:HTMLFormElement}) {
+    event.preventDefault()
+    if (!selected || saving) return
+    const data = new FormData(event.currentTarget)
+    const changes:TrackOverride = {}
+    for (const key of keys) {
+      const value = String(data.get(key) ?? '').trim()
+      if (value === String(selected[key] ?? '')) continue
+      if (key === 'year' || key === 'track_number' || key === 'disc_number') changes[key] = Number(value)
+      else changes[key] = value
+    }
+    problem = ''
+    saving = true
+    try {
+      const { track } = await overrideTrackMetadata(selected.id,changes)
+      selected = track
+      updated(track)
+      if (player.track?.id === track.id) player.track = track
+      app.dirty = editing = false
+      saved = true
+    } catch (e) { problem = message(e) }
+    finally { saving = false }
+  }
   let error = $state('')
   async function details(track:Track) {
     selected = track
+    saved = false
     error = ''
     try {
       const result = await api.track(track.id)
@@ -55,7 +96,7 @@
 
 {#if selected}
   {const track = $derived(selected)}
-  <Dialog drawer title="Track details" close={() => selected = undefined}>
+  <Dialog drawer title="Track details" busy={saving} {close}>
     <div class="stack">
       <div class="row">
         <CoverArt art={track.cover_art_id} artist={track.artist_name} title={track.album_title} size={84}/>
@@ -74,7 +115,34 @@
         <div><dt>File size</dt><dd class="number">{bytes(track.file_size)}</dd></div>
         <div><dt>Source</dt><dd><code>{track.relative_path ?? track.source_kind ?? '—'}</code></dd></div>
       </dl>
+      {#if saved}<p role="status">Metadata override saved.</p>{/if}
+      {#if editing}
+        <form onsubmit={save} oninput={() => app.dirty = true}>
+          <h3>Edit metadata override</h3>
+          <p>These changes affect the catalog. Audio files stay unchanged.</p>
+          <fieldset class="stack" disabled={saving}>
+            {#each keys as key}
+              <label>{fields[key]}
+                {#if key === 'year' || key === 'track_number' || key === 'disc_number'}
+                  <input type="number" name={key} min="0" step="1" value={track[key] ?? ''} required={track[key] != null}/>
+                {:else}
+                  <input name={key} value={track[key] ?? ''} required={key !== 'genre'}/>
+                {/if}
+              </label>
+            {/each}
+          </fieldset>
+          {#if problem}<p class="error" role="alert">{problem}</p>{/if}
+          <div class="actions">
+            <button type="button" disabled={saving} onclick={cancel}>Cancel</button>
+            <button class="primary" disabled={saving || !app.dirty}>{saving ? 'Saving…' : 'Save override'}</button>
+          </div>
+        </form>
+      {:else}
+      {#if app.user?.role === 'admin' || app.curatable.includes(track.library_id)}
+        <button onclick={() => { editing = true; saved = false }}>Edit metadata override</button>
+      {/if}
       <button class="primary" disabled={!available(track)} onclick={() => { preview(track); selected = undefined }}><Play size={16}/>Preview</button>
+      {/if}
     </div>
   </Dialog>
 {/if}

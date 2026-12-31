@@ -1,14 +1,14 @@
 <script lang="ts">
   import type { Snippet } from 'svelte'
-  import { AudioLines, LayoutDashboard, Library, Disc3, Users, Network, Menu, CircleUserRound, ChevronDown, ListChecks, LogOut } from 'lucide-svelte'
-  import { app, pages, active, phase, showJobs, libraryName, logout, refreshJobs } from '../lib/state.svelte'
+  import { AudioLines, LayoutDashboard, Library, Disc3, Users, Network, Menu, CircleUserRound, ChevronDown, ListChecks, Inbox, LogOut } from 'lucide-svelte'
+  import { app, pages, canVisit, active, phase, showJobs, libraryName, logout, refreshJobs } from '../lib/state.svelte'
   import { message } from '../lib/api'
   import { timestamp } from '../lib/format'
   import PreviewPlayer from './PreviewPlayer.svelte'
   import JobsDrawer from './JobsDrawer.svelte'
   import Dialog from './Dialog.svelte'
   let { children }: { children: Snippet } = $props()
-  const icons = [LayoutDashboard, Library, Disc3, Users, Network]
+  const icons = [LayoutDashboard, Library, Disc3, Users, Network, Inbox]
   const current = $derived(app.path.split('/')[1])
   const jobs = $derived(app.jobs.filter(active).sort((a,b) => Date.parse(a.started_at) - Date.parse(b.started_at)))
   const queued = $derived(Object.keys(app.queued))
@@ -33,9 +33,11 @@
 {#snippet navigation()}
   <nav aria-label="Administration">
     {#each pages as page, index}
+      {#if canVisit(page)}
       {const Icon = $derived(icons[index])}
       <a href={'/'+page} aria-current={page === current ? 'page' : undefined} aria-label={page}
         onclick={() => drawer = false}><Icon size={20}/><span>{page}</span></a>
+      {/if}
     {/each}
   </nav>
 {/snippet}
@@ -70,7 +72,7 @@
 {#if account}
   <Dialog title={app.user!.username} close={() => account = false}>
     <div class="stack">
-      <p>Administrator · {app.server?.server_name}</p>
+      <p>{app.user?.role === 'admin' ? 'Administrator' : 'Curator'} · {app.server?.server_name}</p>
       {#if error}<p class="error" role="alert">{error}</p>{/if}
       <button onclick={signOut} disabled={signingOut}><LogOut size={18}/>Sign out</button>
     </div>
@@ -89,12 +91,12 @@
           {jobs.length + queued.length > 1 ? '+' + (jobs.length + queued.length - 1) : ''}</span>
       {/if}
     {/if}
-    <button class="ghost ml-auto" onclick={() => showJobs()}><ListChecks size={18}/>View jobs</button>
+    {#if app.user?.role === 'admin'}<button class="ghost ml-auto" onclick={() => showJobs()}><ListChecks size={18}/>View jobs</button>{/if}
   </div>
   <PreviewPlayer/>
 </div>
 <div class="sr-only" aria-live="polite">{app.announcement}</div>
-{#if app.jobsOpen}<JobsDrawer/>{/if}
+{#if app.jobsOpen && app.user?.role === 'admin'}<JobsDrawer/>{/if}
 
 <style>
   .skip { position:fixed; z-index:10; left:12px; top:-100px; background:var(--surface-panel); padding:12px }
