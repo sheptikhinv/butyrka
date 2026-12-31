@@ -1,0 +1,22 @@
+[package]
+name = "butyrka-subsonic"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+axum.workspace = true
+butyrka-core = { path = "../core" }
+butyrka-db = { path = "../db" }
+butyrka-media = { path = "../media" }
+bytes.workspace = true
+chrono.workspace = true
+futures.workspace = true
+hex.workspace = true
+http.workspace = true
+md-5.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
