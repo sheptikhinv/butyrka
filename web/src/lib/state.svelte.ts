@@ -1,0 +1,231 @@
+import { tick } from 'svelte'
+import type { Results } from './api'
+import { api, ApiError, message, resetSession, type User, type Setup, type Session, type Job, type Shelf, type Track } from './api'
+
+export const pages = ['dashboard', 'libraries', 'catalog', 'accounts'] as const
+const authorized = (path: string) => /^\/(dashboard|libraries|accounts|catalog(\/(artist|album)\/[\w-]+)?)$/.test(path)
+let requested = authorized(location.pathname) ? location.pathname + location.search : '/dashboard'
+export const app = $state({
+  server: null as Setup | null, user: null as User | null, loading: true, problem: '', notice: '',
+  path: location.pathname, query: location.search, ffmpeg: false,
+  libraries: [] as Shelf[], jobs: [] as Job[], queued: {} as Record<string, string>,
+  jobsOpen: false, selectedJob: '', refreshed: '', stale: '', announcement: '', revision: 0,
+  dirty: false, restoring: false
+})
+export function libraryName(id: string) {
+  return app.libraries.find(l => l.id === id)?.name ?? 'Unknown library'
+}
+export function active(job: Job) { return job.status === 'running' || job.status === 'queued' }
+export function phase(job: Job) {
+  if (job.status === 'running') return job.files_discovered ? 'Reading tags' : 'Discovering'
+  return job.status[0].toUpperCase() + job.status.slice(1)
+}
+export function showJobs(id = '') {
+  app.selectedJob = id
+  app.jobsOpen = true
+}
+
+export function focusHeading() {
+  document.querySelector<HTMLElement>('h1')?.focus({ preventScroll: true })
+}
+export function confirmLeave() {
+  return !app.dirty || confirm('Discard unsaved changes?')
+}
+const positions = new Map<string, { y: number; focus?: string; search?: string; results?: Results; more?: Record<keyof Results, boolean> }>()
+let nextEntry = 0
+let entry = String(++nextEntry)
+export function saved() { return positions.get(entry) }
+export function remember(fields: Partial<NonNullable<ReturnType<typeof saved>>>) {
+  positions.set(entry, { y: scrollY, ...saved(), ...fields })
+  if (positions.size > 50) positions.delete(positions.keys().next().value!)
+}
+export async function restore() {
+  const key = entry
+  await tick()
+  if (key !== entry || !app.restoring) return
+  const snapshot = saved()
+  if (snapshot?.focus) document.getElementById(snapshot.focus)?.focus({ preventScroll: true })
+  scrollTo(0, snapshot?.y ?? 0)
+  app.restoring = false
+}
+export function navigate(to: string, replace = false, pop = false) {
+  if (!replace && to === app.path + app.query) {
+    app.jobsOpen = false
+    focusHeading()
+    scrollTo(0,0)
+    return
+  }
+  if (!replace && !confirmLeave()) return
+  app.dirty = false
+  if (!replace) remember({ y:scrollY, focus: document.activeElement?.id })
+  const dest = new URL(to, location.origin)
+  const path = app.server?.needs_setup ? '/setup'
+    : !app.user || app.user.role !== 'admin' ? '/login'
+    : authorized(dest.pathname) || (dest.pathname === '/setup' && app.path === '/setup') ? dest.pathname : '/dashboard'
+  const params = new URLSearchParams()
+  for (const key of ['library','job','add','edit']) {
+    const value = dest.searchParams.get(key)
+    if (authorized(path) && value && /^[\w-]+$/.test(value)) params.set(key, value)
+  }
+  const query = params.size ? '?' + params : ''
+  entry = pop && history.state?.key ? history.state.key : String(++nextEntry)
+  history[replace ? 'replaceState' : 'pushState']({ key: entry }, '', path + query)
+  app.restoring = pop
+  app.jobsOpen = false
+  app.path = path
+  app.query = query
+  document.title = (path.split('/')[1] || 'Butyrka').replace(/^./, c => c.toUpperCase()) + ' · Butyrka'
+  void tick().then(() => {
+    focusHeading()
+    if (!pop) scrollTo(0, 0)
+    else if (!path.startsWith('/catalog')) void restore()
+  })
+}
+export function follow(event: MouseEvent) {
+  if (event.defaultPrevented || event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+  const link = (event.target as Element).closest('a')
+  if (!link || link.target || link.origin !== location.origin || link.hash || !authorized(link.pathname)) return
+  event.preventDefault()
+  navigate(link.pathname + link.search)
+}
+export function back() {
+  if (!confirmLeave()) {
+    history.pushState({ key: entry }, '', app.path + app.query)
+    return
+  }
+  remember({ y:scrollY })
+  navigate(location.pathname + location.search, true, true)
+}
+
+let timer: ReturnType<typeof setTimeout>
+let sequence = 0
+export async function refreshJobs() {
+  if (app.user?.role !== 'admin') return
+  const seq = ++sequence
+  clearTimeout(timer)
+  try {
+    const { jobs } = await api.jobs({ limit: 100 })
+    if (seq !== sequence) return
+    const changes = jobs.filter(j => {
+      const prev = app.jobs.find(old => old.id === j.id)
+      return prev ? phase(prev) !== phase(j) : active(j) || !!app.refreshed
+    })
+    for (const job of jobs) {
+      if (job.library_id in app.queued && job.id !== app.queued[job.library_id] &&
+        !app.jobs.some(old => old.id === job.id)) delete app.queued[job.library_id]
+    }
+    const changed = changes.some(j => !active(j))
+    if (changes.length) app.announcement = changes.map(j => libraryName(j.library_id) + ' · ' + phase(j)).join('. ')
+    app.jobs = jobs
+    app.stale = ''
+    app.refreshed = new Date().toISOString()
+    if (changed) {
+      app.revision++
+      await loadLibraries()
+    }
+  } catch (error) {
+    if (seq === sequence) app.stale = message(error)
+  } finally {
+    if (seq === sequence) timer = setTimeout(refreshJobs, app.jobs.some(active) || Object.keys(app.queued).length ? 2000 : 30000)
+  }
+}
+export function queued(id: string) {
+  app.queued[id] = app.jobs.find(j => j.library_id === id)?.id ?? ''
+  void refreshJobs()
+}
+let librarySequence = 0
+export async function loadLibraries() {
+  const seq = ++librarySequence
+  const result = await api.libraries()
+  if (seq === librarySequence) app.libraries = result.libraries
+}
+function start() {
+  if (app.user?.role !== 'admin') return
+  void refreshJobs()
+  void api.health().then(data => { app.ffmpeg = data.ffmpeg_available }).catch(() => {})
+  void loadLibraries().catch(error => { if (app.user) app.stale = message(error) })
+}
+export function authenticated(result: Session, setup = false) {
+  resetSession(result.token)
+  app.user = result.user
+  app.server = { ...app.server!, server_name: result.server_name, needs_setup: false }
+  app.notice = ''
+  if (!setup) navigate(requested, true)
+  start()
+}
+export async function boot() {
+  app.loading = true
+  app.problem = ''
+  try {
+    app.server = await api.setupStatus()
+    if (!app.server.needs_setup) {
+      try { app.user = (await api.me()).user }
+      catch (error) { if (!(error instanceof ApiError && error.status === 401)) throw error }
+    }
+    navigate(requested, true)
+    start()
+  } catch (error) { app.problem = message(error) }
+  finally { app.loading = false }
+}
+export function expire(manual = false) {
+  if (!app.user) return
+  requested = !manual && authorized(app.path) ? app.path + app.query : '/dashboard'
+  resetSession()
+  closePlayer()
+  player.format = 'original'
+  positions.clear()
+  ++sequence
+  ++librarySequence
+  clearTimeout(timer)
+  Object.assign(app, { user:null, libraries:[], jobs:[], queued:{}, stale:'', refreshed:'', announcement:'',
+    selectedJob:'', ffmpeg:false, notice:manual ? '' : 'Your session expired. Sign in again.' })
+  navigate('/login', true)
+}
+export async function logout() {
+  if (!confirmLeave()) return
+  await api.logout()
+  expire(true)
+}
+
+export const player = $state({
+  audio: undefined as HTMLAudioElement | undefined, track: null as Track | null, playing:false, time:0,
+  duration:0, volume:0.8, format:'original' as 'original'|'mp3'|'opus', bitrate:192, error:'', expanded:false
+})
+export function closePlayer() {
+  const audio = player.audio
+  player.track = null
+  player.error = ''
+  player.playing = player.expanded = false
+  audio?.pause()
+  audio?.removeAttribute('src')
+  audio?.load()
+}
+export function preview(track: Track) {
+  const audio = player.audio
+  if (!audio) return
+  audio.pause()
+  player.track = track
+  player.error = ''
+  player.time = 0
+  player.duration = track.duration_ms / 1000
+  audio.volume = player.volume
+  audio.src = api.stream(track.id, player.format === 'original' ? {} : { format: player.format, max_bitrate: player.bitrate })
+  audio.load()
+  play()
+}
+export function play() {
+  const audio = player.audio
+  if (!audio) return
+  if (!audio.paused) { audio.pause(); return }
+  void audio.play().catch(error => {
+    if (error.name !== 'AbortError' && player.track) playbackError()
+  })
+}
+export function playbackError() {
+  if (!player.track || player.error) return
+  player.error = player.format === 'original'
+    ? 'Cannot play this file.' + (app.ffmpeg ? ' Try MP3 or Opus.' : ' Check browser support and file availability.')
+    : 'Transcoding failed. The encoder may be busy. Try again.'
+  player.expanded = true
+  void api.me().catch(() => {})
+}

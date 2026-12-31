@@ -1,0 +1,27 @@
+# Rust build artifacts
+/target
+Cargo.lock.bak
+
+# Frontend
+/web/node_modules
+/web/dist
+/web/.svelte-kit
+
+# Local runtime & test data
+/data
+/music
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.local
+
+# Python worker
+/workers/metadata/.venv
+/workers/metadata/__pycache__
+*.pyc
+.pytest_cache
+
+# OS / editors
+.DS_Store
+*.swp
