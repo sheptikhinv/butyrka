@@ -34,6 +34,14 @@ pub struct CliArgs {
     /// Maximum concurrent library scans
     #[arg(long, env = "BUTYRKA_MAX_SCANS")]
     pub max_scans: Option<usize>,
+
+    /// Maximum federation audio cache size in bytes (0 disables caching)
+    #[arg(long, env = "BUTYRKA_FEDERATION_CACHE_BYTES")]
+    pub federation_cache_bytes: Option<u64>,
+
+    /// Allow plain HTTP federation inside a protected LAN/overlay network
+    #[arg(long, env = "BUTYRKA_ALLOW_INSECURE_FEDERATION_HTTP")]
+    pub allow_insecure_federation_http: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,6 +131,12 @@ impl ServerConfig {
         }
         if let Some(ms) = args.max_scans {
             cfg.max_scans = ms;
+        }
+        if let Some(fcb) = args.federation_cache_bytes {
+            cfg.federation_cache_max_bytes = fcb;
+        }
+        if args.allow_insecure_federation_http {
+            cfg.allow_insecure_federation_http = true;
         }
         Ok(cfg)
     }

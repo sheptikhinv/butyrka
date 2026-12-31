@@ -12,6 +12,7 @@ anyhow.workspace = true
 axum.workspace = true
 butyrka-core = { path = "../core" }
 butyrka-db = { path = "../db" }
+butyrka-federation = { path = "../federation" }
 butyrka-media = { path = "../media" }
 butyrka-subsonic = { path = "../subsonic" }
 bytes.workspace = true

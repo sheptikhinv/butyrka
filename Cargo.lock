@@ -301,7 +301,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "butyrka-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -328,7 +328,7 @@ dependencies = [
 
 [[package]]
 name = "butyrka-db"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "serde",
@@ -342,8 +342,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "butyrka-federation"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "butyrka-core",
+ "butyrka-db",
+ "butyrka-media",
+ "butyrka-subsonic",
+ "bytes",
+ "chrono",
+ "ed25519-dalek",
+ "futures",
+ "hex",
+ "http",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "butyrka-media"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -358,12 +387,13 @@ dependencies = [
 
 [[package]]
 name = "butyrka-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
  "butyrka-core",
  "butyrka-db",
+ "butyrka-federation",
  "butyrka-media",
  "butyrka-subsonic",
  "bytes",
@@ -394,9 +424,8 @@ dependencies = [
 
 [[package]]
 name = "butyrka-subsonic"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
- "anyhow",
  "axum",
  "butyrka-core",
  "butyrka-db",

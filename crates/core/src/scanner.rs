@@ -300,6 +300,15 @@ pub async fn scan_library(ctx: &CoreContext, library_id: &str) -> Result<ScanJob
                     .bind(&src.track_id)
                     .execute(pool)
                     .await?;
+                let _ = sqlx::query(
+                    "INSERT INTO library_changelog (library_id, op, entity_kind, entity_id, payload_json, created_at)
+                     VALUES (?, 'delete', 'track', ?, NULL, ?)",
+                )
+                .bind(library_id)
+                .bind(&src.track_id)
+                .bind(&now)
+                .execute(pool)
+                .await;
                 tracks_missing += 1;
             }
         }
@@ -675,7 +684,139 @@ async fn insert_new_track_and_source(
     )
     .await?;
 
+    // Append federation changelog entries for incremental peer sync
+    append_track_upsert_changelog(
+        pool,
+        &library.id,
+        &primary_artist_id,
+        &meta.artist,
+        &album_id,
+        &meta.album,
+        &album_artist_id,
+        &meta.album_artist,
+        meta.year,
+        meta.genre.as_deref(),
+        cover_art_id,
+        &track_id,
+        meta,
+        file.file_size,
+        &content_hash[..16.min(content_hash.len())],
+        &now,
+    )
+    .await;
+
     Ok(source_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn append_track_upsert_changelog(
+    pool: &SqlitePool,
+    library_id: &str,
+    artist_id: &str,
+    artist_name: &str,
+    album_id: &str,
+    album_title: &str,
+    album_artist_id: &str,
+    album_artist_name: &str,
+    year: Option<i64>,
+    genre: Option<&str>,
+    cover_art_id: Option<&str>,
+    track_id: &str,
+    meta: &ScannedMetadata,
+    file_size: i64,
+    source_version: &str,
+    now: &str,
+) {
+    let artist_payload = serde_json::json!({
+        "kind": "artist",
+        "id": artist_id,
+        "name": artist_name,
+    })
+    .to_string();
+    let _ = sqlx::query(
+        "INSERT INTO library_changelog (library_id, op, entity_kind, entity_id, payload_json, created_at)
+         VALUES (?, 'upsert', 'artist', ?, ?, ?)",
+    )
+    .bind(library_id)
+    .bind(artist_id)
+    .bind(&artist_payload)
+    .bind(now)
+    .execute(pool)
+    .await;
+
+    if let Some(cov_id) = cover_art_id {
+        let art_payload = serde_json::json!({
+            "kind": "artwork",
+            "id": cov_id,
+            "mime": "image/jpeg",
+        })
+        .to_string();
+        let _ = sqlx::query(
+            "INSERT INTO library_changelog (library_id, op, entity_kind, entity_id, payload_json, created_at)
+             VALUES (?, 'upsert', 'artwork', ?, ?, ?)",
+        )
+        .bind(library_id)
+        .bind(cov_id)
+        .bind(&art_payload)
+        .bind(now)
+        .execute(pool)
+        .await;
+    }
+
+    let release_payload = serde_json::json!({
+        "kind": "release",
+        "id": album_id,
+        "title": album_title,
+        "credits": [{ "artist_id": album_artist_id, "name": album_artist_name, "role": "album_artist" }],
+        "year": year,
+        "genre": genre,
+        "artwork_id": cover_art_id,
+        "musicbrainz_release_id": meta.musicbrainz_album_id,
+    })
+    .to_string();
+    let _ = sqlx::query(
+        "INSERT INTO library_changelog (library_id, op, entity_kind, entity_id, payload_json, created_at)
+         VALUES (?, 'upsert', 'release', ?, ?, ?)",
+    )
+    .bind(library_id)
+    .bind(album_id)
+    .bind(&release_payload)
+    .bind(now)
+    .execute(pool)
+    .await;
+
+    let track_payload = serde_json::json!({
+        "kind": "track",
+        "id": track_id,
+        "title": meta.title,
+        "release_id": album_id,
+        "disc": meta.disc_number,
+        "number": meta.track_number,
+        "credits": [{ "artist_id": artist_id, "name": artist_name, "role": "artist" }],
+        "duration_ms": meta.duration_ms,
+        "genre": genre,
+        "artwork_id": cover_art_id,
+        "musicbrainz_recording_id": meta.musicbrainz_recording_id,
+        "available": true,
+        "source": {
+            "version": source_version,
+            "codec": meta.codec,
+            "mime": meta.mime_type,
+            "bitrate_kbps": meta.bitrate_kbps,
+            "size_bytes": file_size,
+        }
+    })
+    .to_string();
+    let _ = sqlx::query(
+        "INSERT INTO library_changelog (library_id, op, entity_kind, entity_id, payload_json, created_at)
+         VALUES (?, 'upsert', 'track', ?, ?, ?)",
+    )
+    .bind(library_id)
+    .bind(track_id)
+    .bind(&track_payload)
+    .bind(now)
+    .execute(pool)
+    .await;
 }
 
 async fn update_existing_track_and_source(
