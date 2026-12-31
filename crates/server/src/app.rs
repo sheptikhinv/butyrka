@@ -13,6 +13,7 @@ use butyrka_subsonic::{subsonic_router, RemoteMediaHook, SubsonicState};
 use crate::admin_api::admin_router;
 use crate::assets::serve_spa;
 use crate::config::ServerConfig;
+use crate::managed_api::managed_router;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -63,6 +64,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(subsonic_router(subsonic_state))
         .merge(fed_wire)
         .merge(fed_admin)
+        .merge(managed_router(state.clone()))
         .merge(admin_router(state))
         .fallback(serve_spa)
         .layer(cors)
